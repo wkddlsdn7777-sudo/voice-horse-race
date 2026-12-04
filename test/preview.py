@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""보고용 화면 캡처 (팀 이름을 실제처럼 넣고 중반 레이스 장면을 담는다)."""
+"""보고용 화면 캡처 (팀 이름을 실제처럼 넣고 중반 레이스 장면을 담는다).
+
+  python3 test/preview.py
+
+미리보기는 3D 해상도를 낮추지 않도록 진행자 화면을 ?hq=1 로 연다.
+"""
 import json
 import os
 import subprocess
@@ -26,6 +31,18 @@ def api(path, obj=None):
         return json.loads(r.read().decode())
 
 
+def shot(page, name, tries=6, quality=90):
+    path = os.path.join(OUT, name)
+    for i in range(tries):
+        try:
+            page.screenshot(path=path, type="jpeg", quality=quality, timeout=20000)
+            return path
+        except Exception as e:  # noqa: BLE001
+            print("  스크린샷 재시도", name, str(e)[:60])
+            time.sleep(0.8 + i * 0.5)
+    return None
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     srv = subprocess.Popen([sys.executable, os.path.join(ROOT, "server.py"), "--port", str(PORT)],
@@ -47,17 +64,17 @@ def main():
                 api("/api/admin", {"room": code, "key": key, "action": "rename", "team": i, "name": n})
             api("/api/admin", {"room": code, "key": key, "action": "duration", "value": 26})
 
-            # 진행자
+            # 진행자 (3D 고해상도)
             hctx = br.new_context(viewport={"width": 1600, "height": 900})
             host = hctx.new_page()
-            host.goto(BASE + "/host?room=%s&k=%s" % (code, key))
+            host.goto(BASE + "/host?room=%s&k=%s&hq=1" % (code, key))
             host.wait_for_selector(".lane")
 
             # 참가자 10명 (팀별 2명) - 1명만 화면, 나머지는 API로 소리 흉내
             players = []
             lv = [0.95, 0.85, 0.7, 0.55, 0.4]
             for t in range(5):
-                for k in range(2):
+                for k in range(1 if t == 0 else 2):   # 브라우저 참가자가 1팀에 한 명 더 들어간다
                     d = api("/api/join", {"room": code, "team": t})
                     players.append((d["playerId"], t))
 
@@ -67,13 +84,14 @@ def main():
             pg.goto(BASE + "/play?room=" + code)
             pg.wait_for_selector(".team-btn")
             pg.wait_for_timeout(500)
-            pg.screenshot(path=os.path.join(OUT, "4-참가자-팀선택.png"))
+            shot(pg, "4-참가자-팀선택.jpg")
             pg.locator(".team-btn").nth(0).click()
             pg.wait_for_selector("#raceScreen:not(.hidden)")
             pg.wait_for_timeout(900)
 
-            host.wait_for_timeout(600)
-            host.screenshot(path=os.path.join(OUT, "1-진행자-대기.png"))
+            host.wait_for_function("window.RACE3D && window.RACE3D.ready", timeout=20000)
+            host.wait_for_timeout(1500)
+            shot(host, "1-진행자-대기.jpg")
 
             stop = threading.Event()
 
@@ -89,14 +107,14 @@ def main():
             [t.start() for t in ts]
             time.sleep(0.4)
             api("/api/start", {"room": code, "key": key})
-            host.wait_for_timeout(3500)
-            host.screenshot(path=os.path.join(OUT, "2-진행자-카운트다운.png"))
-            host.wait_for_timeout(8000)
-            host.screenshot(path=os.path.join(OUT, "3-진행자-레이스.png"))
-            pg.screenshot(path=os.path.join(OUT, "5-참가자-레이스.png"))
-            host.wait_for_selector(".winner", timeout=40000)
-            host.wait_for_timeout(1200)
-            host.screenshot(path=os.path.join(OUT, "6-진행자-우승.png"))
+            host.wait_for_timeout(1400)
+            shot(host, "2-진행자-카운트다운.jpg")
+            host.wait_for_timeout(9000)
+            shot(host, "3-진행자-레이스.jpg")
+            shot(pg, "5-참가자-레이스.jpg")
+            host.wait_for_selector(".winner", timeout=60000)
+            host.wait_for_timeout(1500)
+            shot(host, "6-진행자-우승.jpg")
             stop.set()
             br.close()
     finally:

@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏇</text></svg>">
 <script src="/vendor/qrcodejs.min.js"></script>
+<script type="module" src="/race-app.js"></script>
 </head>
 <body class="host">
 <div class="lights" id="lights"></div>
@@ -14,13 +15,17 @@
 <header class="top">
   <div class="brand">🏇 연말 음성 경마 <span class="tag">2026 YEAR-END</span></div>
   <div class="meta"><span class="dot" id="dot"></span><span id="pcount">0명 접속</span></div>
+  <button class="icon-btn" id="muteBtn" title="효과음 켜기/끄기" aria-label="효과음 켜기/끄기" aria-pressed="false">🔊</button>
   <div class="codebox">방 코드 <b id="code">----</b></div>
 </header>
 
 <main class="stage">
   <section class="track-wrap">
-    <div class="lane-scale"><span>출발</span><span>50m</span><span>결승</span></div>
-    <div class="lanes" id="lanes"></div>
+    <div class="scoreboard" id="board"></div>
+    <div class="scene" id="scene">
+      <canvas id="gl"></canvas>
+      <div class="scene-note hidden" id="sceneNote">이 브라우저에서는 3D 화면을 켤 수 없어요. 순위판과 참가자 화면으로 그대로 진행할 수 있습니다.</div>
+    </div>
     <div class="status" id="status">
       <span id="statusText">참가자를 기다리는 중…</span>
       <span class="clock" id="clock">0.0s</span>
@@ -42,7 +47,7 @@
       <button class="btn primary" id="startBtn">시작</button>
       <button class="btn" id="resetBtn">리셋</button>
     </div>
-    <div class="hint">Space: 시작 · R: 리셋 · 팀 이름은 눌러서 수정<br>마이크가 막히면 참가자 화면의 연타 버튼으로도 달립니다.</div>
+    <div class="hint">Space: 시작 · R: 리셋 · M: 효과음 켜기/끄기 · 팀 이름은 눌러서 수정<br>마이크가 막히면 참가자 화면의 연타 버튼으로도 달립니다.</div>
   </aside>
 </main>
 
@@ -75,13 +80,27 @@ if (!ROOM) {
 }
 $('code').textContent = ROOM;
 
+// 3D 모듈이 어떤 이유로든 뜨지 않으면 안내를 띄운다(게임 진행은 그대로 가능)
+setTimeout(function () {
+  if (window.RACE3D) return;
+  var n = $('sceneNote');
+  if (n) {
+    n.classList.remove('hidden');
+    n.textContent = '3D 화면을 켜지 못했어요. 위 점수판과 참가자 화면으로 그대로 진행할 수 있습니다.';
+  }
+}, 5000);
+
 let S = null;               // 마지막 서버 상태
-let lanes = [];             // 레인 DOM 참조
-let pos = [];               // 화면상 말 위치(보간)
-let speed = [];             // 화면상 속도 표시용
+window.RACE_STATE = null;   // 3D 모듈이 읽어 가는 상태
+let lanes = [];             // 점수판 DOM 참조
 let shownRace = -1;
 let overlayMode = '';
 let goUntil = 0;
+let prevPhase = '';
+let prevCount = 0;
+let lastProg = [];
+let lastPollT = 0;
+let speeds = [];
 
 // ---------------------------------------------------------------- QR
 function makeJoinUrl(base) {
@@ -126,25 +145,24 @@ $('joinUrl').onclick = () => {
   } catch (e) {}
 })();
 
-// ---------------------------------------------------------------- 레인
-function buildLanes(n) {
-  const box = $('lanes');
+// ---------------------------------------------------------------- 점수판
+function buildBoard(n) {
+  const box = $('board');
   box.innerHTML = '';
-  lanes = []; pos = []; speed = [];
+  lanes = [];
   for (let i = 0; i < n; i++) {
     const el = document.createElement('div');
     el.className = 'lane';
+    el.dataset.team = i;
     el.style.setProperty('--c', COLOR[i % COLOR.length]);
     el.innerHTML =
-      '<div class="lane-badge">' +
-        '<span class="lane-rank">-</span>' +
+      '<div class="lane-top">' +
+        '<span class="lane-rank">–</span>' +
         '<span class="lane-name" contenteditable="true" spellcheck="false"></span>' +
-        '<span class="lane-members">0</span>' +
+        '<span class="lane-members">—</span>' +
+        '<span class="lane-pct">0%</span>' +
       '</div>' +
-      '<div class="lane-track"><div class="lane-fill"></div>' +
-        '<div class="runner"><span class="horse">🐎</span></div>' +
-      '</div>' +
-      '<div class="lane-pct">0%</div>';
+      '<div class="lane-bar"><i></i></div>';
     box.appendChild(el);
     const nameEl = el.querySelector('.lane-name');
     nameEl.dataset.team = i;
@@ -155,11 +173,9 @@ function buildLanes(n) {
       rank: el.querySelector('.lane-rank'),
       name: nameEl,
       members: el.querySelector('.lane-members'),
-      fill: el.querySelector('.lane-fill'),
-      runner: el.querySelector('.runner'),
-      pct: el.querySelector('.lane-pct')
+      pct: el.querySelector('.lane-pct'),
+      bar: el.querySelector('.lane-bar > i')
     });
-    pos.push(0); speed.push(0);
   }
   rebuildTeamList(n);
 }
@@ -188,6 +204,26 @@ async function renameTeam(i, name) {
   } catch (e) {}
 }
 
+// ---------------------------------------------------------------- 효과음
+const A = () => window.RaceAudio;
+const muteBtn = $('muteBtn');
+function paintMute() {
+  const a = A();
+  const m = a ? a.muted : false;
+  muteBtn.textContent = m ? '🔇' : '🔊';
+  muteBtn.classList.toggle('off', m);
+  muteBtn.setAttribute('aria-pressed', m ? 'true' : 'false');
+  muteBtn.title = m ? '효과음 꺼짐 (눌러서 켜기)' : '효과음 켜짐 (눌러서 끄기)';
+}
+paintMute();
+muteBtn.onclick = () => {
+  const a = A();
+  if (!a) return;
+  a.unlock();
+  a.toggle();
+  paintMute();
+};
+
 // ---------------------------------------------------------------- 폴링
 function conn(ok) { $('dot').classList.toggle('on', !!ok); }
 
@@ -196,6 +232,7 @@ async function poll() {
     const r = await fetch('/api/state?room=' + ROOM, { cache: 'no-store' });
     if (!r.ok) throw new Error('http ' + r.status);
     S = await r.json();
+    window.RACE_STATE = S;
     conn(true);
     paint(S);
   } catch (e) {
@@ -208,23 +245,18 @@ poll();
 // ---------------------------------------------------------------- 그리기
 function paint(s) {
   if (!s || !s.teams) return;
-  if (lanes.length !== s.teams.length) buildLanes(s.teams.length);
+  if (lanes.length !== s.teams.length) buildBoard(s.teams.length);
 
   $('pcount').textContent = s.players + '명 접속';
 
-  const order = s.order || [];
   s.teams.forEach((t, i) => {
     const L = lanes[i];
+    if (!L) return;
     L.rank.textContent = s.phase === 'lobby' ? '–' : (t.finished ? '🏁' : t.rank);
     if (document.activeElement !== L.name && L.name.textContent !== t.name) L.name.textContent = t.name;
     L.members.textContent = t.members ? t.members + '명' : '—';
     L.el.classList.toggle('done', t.finished);
-
-    const tl = $('teamList').children[i];
-    if (tl) {
-      tl.querySelector('.nm').textContent = t.name;
-      tl.querySelector('.cnt').textContent = t.members + '명';
-    }
+    L.el.classList.toggle('lead', s.phase !== 'lobby' && !t.finished && t.rank === 1);
   });
 
   $('clock').textContent = (s.phase === 'racing' ? s.elapsed : (s.phase === 'finished' ? Math.min(s.elapsed, s.duration) : 0)).toFixed(1) + 's';
@@ -263,6 +295,46 @@ function paint(s) {
   } else if (s.phase === 'lobby') {
     if (overlayMode === 'winner') hideOverlay();
   }
+
+  sound(s);
+}
+
+// ---------------------------------------------------------------- 효과음 타이밍
+function sound(s) {
+  const a = A();
+  if (!a) return;
+
+  // 팀별 속도(초당 m) 추정 → 말발굽 간격
+  const now = performance.now();
+  const dt = lastPollT ? Math.max(0.05, (now - lastPollT) / 1000) : 0.2;
+  lastPollT = now;
+  speeds = s.teams.map((t, i) => {
+    const p = lastProg[i] == null ? t.progress : lastProg[i];
+    return Math.max(0, (t.progress - p) / dt);
+  });
+  lastProg = s.teams.map(t => t.progress);
+
+  if (a.teams !== s.teams.length) a.setTeams(s.teams.length);
+  a.update(speeds);
+
+  if (s.phase === 'countdown') {
+    const n = Math.max(1, Math.min(3, Math.ceil(s.countdown)));
+    if (n !== prevCount) { prevCount = n; a.beep(n); }
+  } else if (prevPhase === 'countdown' && s.phase === 'racing') {
+    a.go();
+    a.setRunning(true);
+  }
+
+  if (s.phase === 'racing' && prevPhase !== 'racing') a.setRunning(true);
+  if (s.phase !== 'racing' && prevPhase === 'racing') a.setRunning(false);
+
+  if (s.phase === 'finished' && prevPhase !== 'finished') {
+    a.setRunning(false);
+    if (!a.muted) a.fanfare();
+  }
+  if (s.phase === 'lobby' && prevPhase === 'finished') a.reset();
+
+  prevPhase = s.phase;
 }
 
 function showCountdown(n) {
@@ -322,26 +394,6 @@ function escapeHtml(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
-// ---------------------------------------------------------------- 보간 렌더
-function frame() {
-  if (S && S.teams) {
-    for (let i = 0; i < S.teams.length && i < lanes.length; i++) {
-      const target = S.teams[i].progress;
-      const d = target - pos[i];
-      pos[i] += d * 0.16;
-      const L = lanes[i];
-      const pct = Math.max(0, Math.min(100, (pos[i] / (S.track || 100)) * 100));
-      L.runner.style.left = 'calc((100% - 64px) * ' + (pct / 100).toFixed(4) + ')';
-      L.fill.style.width = pct.toFixed(2) + '%';
-      L.pct.textContent = Math.round(pct) + '%';
-      const moving = Math.abs(d) > 0.02;
-      L.runner.classList.toggle('run', moving);
-    }
-  }
-  requestAnimationFrame(frame);
-}
-requestAnimationFrame(frame);
-
 // ---------------------------------------------------------------- 조작
 async function admin(action, extra) {
   if (!KEY) { alert('진행자 키가 없습니다. 첫 화면에서 다시 열어 주세요.'); return; }
@@ -357,6 +409,7 @@ async function admin(action, extra) {
 
 async function apiStart() {
   if (!KEY) return;
+  if (A()) A().unlock();
   try {
     await fetch('/api/start', {
       method: 'POST',
@@ -376,11 +429,15 @@ async function apiReset() {
   } catch (e) {}
   shownRace = -1;
   hideOverlay();
-  pos = pos.map(() => 0);
+  lastProg = [];
+  if (A()) A().reset();
   setTimeout(poll, 60);
 }
 
-$('startBtn').onclick = () => { if (S && (S.phase === 'lobby' || S.phase === 'finished')) { hideOverlay(); apiStart(); } };
+$('startBtn').onclick = () => {
+  if (A()) A().unlock();
+  if (S && (S.phase === 'lobby' || S.phase === 'finished')) { hideOverlay(); apiStart(); }
+};
 $('resetBtn').onclick = apiReset;
 $('overlay').onclick = () => { if (overlayMode === 'winner') hideOverlay(); };
 
@@ -388,6 +445,7 @@ document.addEventListener('keydown', (e) => {
   if (e.target.isContentEditable) return;
   if (e.code === 'Space') { e.preventDefault(); $('startBtn').click(); }
   if (e.key === 'r' || e.key === 'R') apiReset();
+  if (e.key === 'm' || e.key === 'M') muteBtn.click();
   if (e.key === 'Escape') hideOverlay();
 });
 

@@ -7,10 +7,13 @@
   python3 test/browser_test.py
 
 확인 항목
- 1. 진행자 화면: 5레인 생성, QR 그려짐, 시작/카운트다운/우승 오버레이
+ 1. 진행자 화면: 점수판 5칸, QR 그려짐, 시작/카운트다운/우승 오버레이
  2. 참가자 화면(390px 폭): 레이아웃 넘침 없음, 팀 선택 → 입장, 마이크 권한(grant) 동작
  3. 연타(키보드) 로 진행도가 실제로 오르는지
- 4. 페이지 자바스크립트 오류 없음
+ 4. 3D 경기장: WebGL 캔버스가 실제로 그려지는지, 말이 전진하는지, 다리 관절이 움직이는지,
+    말이 화면 밖으로 나가지 않는지, fps
+ 5. 효과음: 시작 클릭으로 AudioContext가 깨어나는지, 카운트다운/말발굽/팡파레가 울리는지, 음소거 토글
+ 6. 페이지 자바스크립트 오류 없음
 """
 import json
 import os
@@ -29,6 +32,20 @@ from playwright.sync_api import sync_playwright
 
 results = []
 console_errors = []
+
+def shot(page, path, tries=6):
+    """소프트웨어 렌더(테스트 환경)에서는 스크린샷이 일시적으로 실패할 수 있어 재시도한다."""
+    last = None
+    for i in range(tries):
+        try:
+            page.screenshot(path=path, timeout=15000)
+            return True
+        except Exception as e:   # noqa: BLE001
+            last = e
+            time.sleep(0.6 + i * 0.4)
+    print("  (스크린샷 실패)", path, str(last)[:80])
+    return False
+
 
 
 def check(name, ok, detail=""):
@@ -76,7 +93,7 @@ def main():
             hp.on("pageerror", lambda e: console_errors.append("HOME pageerror: " + str(e)))
             hp.goto(BASE + "/")
             hp.wait_for_timeout(500)
-            hp.screenshot(path=os.path.join(SHOTS, "0_home.png"))
+            shot(hp, os.path.join(SHOTS, "0_home.png"))
             hp.click("#createBtn")
             hp.wait_for_url("**/host?room=*", timeout=8000)
             check("첫 화면에서 경기 열기 → 진행자 화면", "/host?room=" in hp.url, hp.url.split("/")[-1])
@@ -103,7 +120,19 @@ def main():
             check("QR 코드 렌더", qr_el > 0 and host.locator("#qr").bounding_box()["width"] > 120,
                   host.locator("#qr").bounding_box())
             check("localhost 안내 표시", not host.locator("#qrNote").is_hidden())
-            host.screenshot(path=os.path.join(SHOTS, "1_host_lobby.png"))
+            check("점수판 이름 편집칸 5개", host.locator(".lane-name[contenteditable='true']").count() == 5,
+                  host.locator(".lane-name[contenteditable='true']").count())
+
+            # ---------- 3D 경기장 ----------
+            host.wait_for_function("window.RACE3D && window.RACE3D.ready", timeout=15000)
+            r3 = host.evaluate("window.RACE3D.stats()")
+            gl_box = host.locator("#gl").bounding_box()
+            check("3D 캔버스 크기", gl_box and gl_box["width"] > 400 and gl_box["height"] > 250, gl_box)
+            check("WebGL 렌더러 살아 있음", r3["webgl"] == 1, "draw calls %s · 삼각형 %s · pixelRatio %s" %
+                  (r3["calls"], r3["triangles"], r3["pixelRatio"]))
+            check("3D 말 5마리 생성", r3["horses"] == 5, r3["horses"])
+            check("소프트웨어 렌더 안내 숨김", host.locator("#sceneNote").is_hidden())
+            shot(host, os.path.join(SHOTS, "1_host_lobby.png"))
 
             # ---------------- 참가자 화면 (390px) ----------------
             players = []
@@ -120,7 +149,7 @@ def main():
                 pg.goto(BASE + "/play?room=" + code)
                 pg.wait_for_selector(".team-btn", timeout=8000)
                 if idx == 0:
-                    pg.screenshot(path=os.path.join(SHOTS, "0b_player_join.png"))
+                    shot(pg, os.path.join(SHOTS, "0b_player_join.png"))
                 btns = pg.locator(".team-btn")
                 btns.nth(team).click()
                 pg.wait_for_selector("#raceScreen:not(.hidden)", timeout=5000)
@@ -142,7 +171,7 @@ def main():
             check("연타 버튼이 화면 안에 있음", tapbox and tapbox["y"] + tapbox["height"] <= ov["ih"] + 1,
                   tapbox)
             check("진행 바 2줄(팀/목소리) 표시", p0.locator(".prog-row").count() == 2)
-            p0.screenshot(path=os.path.join(SHOTS, "2_player_joined.png"))
+            shot(p0, os.path.join(SHOTS, "2_player_joined.png"))
 
             # 작은 폰(360x640)에서도 깨지지 않는지
             small = players[-1]["page"]
@@ -154,7 +183,7 @@ def main():
             check("360px 에서 연타 버튼 보임",
                   small.locator("#tapBtn").bounding_box()["y"] + small.locator("#tapBtn").bounding_box()["height"] <= ov2["sh"] + 1,
                   ov2)
-            small.screenshot(path=os.path.join(SHOTS, "2b_player_360.png"))
+            shot(small, os.path.join(SHOTS, "2b_player_360.png"))
             small.set_viewport_size({"width": 390, "height": 844})
 
             # 새로고침해도 같은 팀으로 복귀
@@ -174,17 +203,30 @@ def main():
             fl = p0.evaluate("window.__floorDb")
             check("마이크 음량이 잡힘(가짜 장치 톤)", mx > 0.05, "max %.2f / 현재 %.2f / 바닥 %.0fdB" % (mx, lvl, fl or 0))
 
+            # 효과음: 시작 버튼을 누르기 전에는 AudioContext가 없다
+            check("시작 전에는 오디오 꺼져 있음", host.evaluate("window.RaceAudio.state") == "none",
+                  host.evaluate("window.RaceAudio.state"))
+
             # ---------------- 경기 ----------------
             host.click("#startBtn")
-            host.wait_for_timeout(700)
+            try:
+                host.wait_for_selector("#overlay:not(.hidden)", timeout=4000)
+            except Exception:
+                pass
             check("카운트다운 표시", not host.locator("#overlay").is_hidden(),
                   host.inner_text("#overlay")[:12])
-            host.screenshot(path=os.path.join(SHOTS, "3_host_countdown.png"))
+            shot(host, os.path.join(SHOTS, "3_host_countdown.png"))
+
+            check("시작 클릭으로 오디오 깨어남", host.evaluate("window.RaceAudio.state") == "running",
+                  host.evaluate("window.RaceAudio.state"))
+            host.wait_for_timeout(1200)
+            ac = host.evaluate("window.RaceAudio.count")
+            check("카운트다운 비프가 울림", ac["beeps"] >= 1, ac)
 
             host.wait_for_timeout(2800)
             st = api("/api/state?room=" + code)
             check("경기 진행(racing)", st["phase"] == "racing", st["phase"])
-            host.screenshot(path=os.path.join(SHOTS, "4_host_racing.png"))
+            shot(host, os.path.join(SHOTS, "4_host_racing.png"))
 
             # 3팀(사람 1명)은 연타만, 나머지는 마이크(가짜 장치) 소리
             tapper = players[4]["page"]  # team 2
@@ -197,7 +239,27 @@ def main():
             p2 = st["teams"][2]["progress"]
             check("연타로 말이 전진", p2 > 1.0, "3팀 %.1fm" % p2)
 
-            p0.screenshot(path=os.path.join(SHOTS, "5_player_racing.png"))
+            # ---------- 3D: 말이 실제로 달리는지 ----------
+            a = host.evaluate("window.RACE3D.stats()")
+            host.wait_for_timeout(700)
+            b = host.evaluate("window.RACE3D.stats()")
+            moved = [round(b["positions"][i] - a["positions"][i], 2) for i in range(len(a["positions"]))]
+            check("3D 말 위치가 전진", all(m > 0.2 for m in moved), moved)
+            # 갤럽 주기가 빨라 순간값 두 개를 비교하면 우연히 비슷할 수 있어 여러 번 찍어 변화폭을 본다
+            samples = [a["legs"][0], b["legs"][0]]
+            for _ in range(5):
+                host.wait_for_timeout(140)
+                samples.append(host.evaluate("window.RACE3D.stats().legs[0]"))
+            leg_delta = max(max(s_[i] for s_ in samples) - min(s_[i] for s_ in samples)
+                            for i in range(len(samples[0])))
+            check("다리 관절이 굽이침(각도 변화)", leg_delta > 0.15, "각도 변화폭 %.2f rad" % leg_delta)
+            on_screen = all(0 <= p[0] <= 1000 for p in b["screen"])
+            check("말 5마리가 모두 화면 안", on_screen, [p[0] for p in b["screen"]])
+            check("말발굽 소리 발생", host.evaluate("window.RaceAudio.count.hoofs") > 0,
+                  host.evaluate("window.RaceAudio.count.hoofs"))
+            check("3D 프레임이 계속 돎", b["fps"] > 0, "fps %.1f (소프트웨어 렌더)" % b["fps"])
+
+            shot(p0, os.path.join(SHOTS, "5_player_racing.png"))
 
             # 결승/우승 오버레이
             host.wait_for_selector(".winner", timeout=35000)
@@ -205,20 +267,38 @@ def main():
             check("경기 종료 판정", st["phase"] == "finished", st["phase"])
             check("우승 팀 존재", st["winner"] is not None, st["teams"][st["winner"]]["name"])
             host.wait_for_timeout(900)
-            host.screenshot(path=os.path.join(SHOTS, "6_host_winner.png"))
+            shot(host, os.path.join(SHOTS, "6_host_winner.png"))
             check("참가자 화면에 결과 표시", not p0.locator("#overlay").is_hidden(),
                   p0.inner_text("#overlay")[:20].replace("\n", " "))
-            p0.screenshot(path=os.path.join(SHOTS, "6b_player_result.png"))
+            shot(p0, os.path.join(SHOTS, "6b_player_result.png"))
+
+            # 팡파레
+            check("우승 팡파레가 울림", host.evaluate("window.RaceAudio.count.fanfares") >= 1,
+                  host.evaluate("window.RaceAudio.count"))
 
             # 파일 크기 줄이기용 추가 캡쳐(1280x720 발표 해상도)
             host.set_viewport_size({"width": 1280, "height": 720})
             host.wait_for_timeout(600)
-            host.screenshot(path=os.path.join(SHOTS, "7_host_1280.png"))
+            ovh = host.evaluate("({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
+                                "sh: document.documentElement.scrollHeight, ih: window.innerHeight})")
+            check("1280x720 진행자 화면 넘침 없음",
+                  ovh["sw"] <= ovh["iw"] + 1 and ovh["sh"] <= ovh["ih"] + 1, ovh)
+            shot(host, os.path.join(SHOTS, "7_host_1280.png"))
 
             # ---------------- 리셋 ----------------
             host.click("#ovClose")
             host.wait_for_timeout(300)
             check("우승 화면 닫기", host.locator("#overlay").is_hidden())
+
+            # 음소거 토글 (오버레이가 닫힌 뒤에 눌러야 버튼이 가려지지 않는다)
+            host.click("#muteBtn")
+            host.wait_for_timeout(250)
+            check("음소거 토글 켜짐", host.get_attribute("#muteBtn", "aria-pressed") == "true" and
+                  host.evaluate("window.RaceAudio.muted") is True, host.inner_text("#muteBtn"))
+            host.click("#muteBtn")
+            host.wait_for_timeout(250)
+            check("음소거 토글 꺼짐", host.get_attribute("#muteBtn", "aria-pressed") == "false" and
+                  host.evaluate("window.RaceAudio.muted") is False, host.inner_text("#muteBtn"))
             host.click("#resetBtn")
             host.wait_for_timeout(500)
             st = api("/api/state?room=" + code)
