@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#07060f">
+<title>연말 음성 경마 · 참가자</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏇</text></svg>">
+</head>
+<body class="p">
+<div class="lights" id="lights"></div>
+<div class="p-top">
+  <span class="chip">방 <b id="code">----</b></span>
+  <span class="spacer"></span>
+  <span class="chip hidden" id="timeChip">0.0s</span>
+  <span class="chip" id="net">연결 중…</span>
+</div>
+
+<div class="p-body">
+  <!-- 팀 선택 -->
+  <section id="joinScreen">
+    <h1>팀을 고르세요</h1>
+    <p class="lead">같은 팀끼리 함께 소리 지르면 말이 더 빨라집니다</p>
+    <div class="team-grid" id="teamGrid"><div class="lead">불러오는 중…</div></div>
+    <p class="lead" style="margin-top:14px;font-size:12px;line-height:1.6">팀을 누르면 마이크 권한을 물어봐요.<br>괜찮으면 <b>허용</b>, 안 되면 연타 버튼으로 참여할 수 있어요.</p>
+  </section>
+
+  <!-- 경기 -->
+  <section id="raceScreen" class="race-screen hidden">
+    <div class="myteam" id="myTeam">
+      <span class="nm">-</span>
+      <span class="rank" id="myProg">0%</span>
+    </div>
+    <div class="rank-big"><span id="rankNum">-</span><small id="rankSub">현재 우리 팀 순위</small></div>
+    <div class="prog-row">
+      <span class="lb">우리 팀</span>
+      <div class="meter thin"><i id="teamFill"></i></div>
+      <b id="teamPct">0%</b>
+    </div>
+    <div class="prog-row">
+      <span class="lb">내 목소리</span>
+      <div class="meter thin voice"><i id="meterFill"></i></div>
+      <b id="lvPct">0</b>
+    </div>
+    <div class="mic-row">
+      <span class="st warn" id="micSt">마이크 대기</span>
+      <span id="micMsg">소리를 질러 주세요</span>
+      <button class="btn hidden" id="micBtn">마이크 다시 켜기</button>
+    </div>
+    <button class="tap-btn" id="tapBtn">연타!<small>마이크가 안 되면 이 버튼을 빠르게</small></button>
+    <div class="waiting" id="waitMsg">진행자의 시작을 기다리는 중…</div>
+  </section>
+</div>
+<div class="foot">연말 음성 경마</div>
+<div class="overlay hidden" id="overlay"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const COLOR = ['#ff3b5c', '#3b82f6', '#22c55e', '#facc15', '#a855f7', '#06b6d4'];
+const qs = new URLSearchParams(location.search);
+const ROOM = (qs.get('room') || '').toUpperCase();
+const STORE = 'vhr:' + ROOM;
+
+(function lights() {
+  const box = $('lights');
+  for (let i = 0; i < 40; i++) {
+    const s = document.createElement('i');
+    s.style.left = Math.random() * 100 + '%';
+    s.style.top = Math.random() * 100 + '%';
+    s.style.animationDelay = (Math.random() * 4).toFixed(2) + 's';
+    s.style.animationDuration = (3 + Math.random() * 5).toFixed(2) + 's';
+    box.appendChild(s);
+  }
+})();
+
+if (!ROOM) {
+  document.body.innerHTML = '<div style="padding:30vh 24px;text-align:center"><h1>방 코드가 없어요</h1><p style="color:#9aa1b8">QR을 다시 찍어 주세요.</p><a class="btn" href="/">처음으로</a></div>';
+  throw new Error('no room');
+}
+$('code').textContent = ROOM;
+
+let S = null;            // 서버 상태
+let me = null;           // {playerId, team}
+let tapped = 0;          // 보내지 않은 연타 수
+let micLevel = 0;        // 화면 표시용 현재 음량
+let accSum = 0, accN = 0;// 전송 구간 평균용
+let micOn = false;
+let joined = false;
+let lastOverlay = '';
+let soundSeen = 0;
+
+// ---------------------------------------------------------------- 팀 선택
+let teamInfo = [];
+
+async function loadTeams() {
+  try {
+    const r = await fetch('/api/state?room=' + ROOM, { cache: 'no-store' });
+    if (!r.ok) throw 0;
+    const s = await r.json();
+    if (!s.ok) throw 0;
+    teamInfo = s.teams;
+    S = s;
+    renderTeamGrid(s.teams);
+    setNet(true);
+    return s;
+  } catch (e) {
+    setNet(false);
+    return null;
+  }
+}
+
+function renderTeamGrid(teams) {
+  const box = $('teamGrid');
+  const sig = teams.map(t => t.name + t.members).join('|');
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = '';
+  teams.forEach((t, idx) => {
+    const b = document.createElement('button');
+    b.className = 'team-btn' + (teams.length % 2 === 1 && idx === teams.length - 1 ? ' wide' : '');
+    b.style.setProperty('--c', t.color);
+    b.innerHTML = escapeHtml(t.name) + '<small>' + t.members + '명 참여 중</small>';
+    b.onclick = () => pickTeam(t.id);
+    box.appendChild(b);
+  });
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function pickTeam(team) {
+  try {
+    const r = await fetch('/api/join', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, team })
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error);
+    me = { playerId: d.playerId, team: d.team };
+    localStorage.setItem(STORE, JSON.stringify(me));
+    enterRace();
+    initMic();      // 클릭(제스처) 안에서 호출해야 iOS에서 권한창이 뜬다
+  } catch (e) {
+    alert('입장에 실패했어요: ' + e.message);
+  }
+}
+
+function enterRace() {
+  joined = true;
+  $('joinScreen').classList.add('hidden');
+  $('raceScreen').classList.remove('hidden');
+  applyTeam();
+  requestWakeLock();
+  startLoops();
+}
+
+function applyTeam() {
+  const t = S && S.teams ? S.teams[me.team] : null;
+  const col = (t && t.color) || COLOR[me.team];
+  const el = $('myTeam');
+  el.style.setProperty('--c', col);
+  el.querySelector('.nm').textContent = (t ? t.name : me.team + '팀') + ' · 내 팀';
+  document.body.style.setProperty('--mycol', col);
+}
+
+async function rejoin() {
+  const raw = localStorage.getItem(STORE);
+  if (!raw) return false;
+  let saved;
+  try { saved = JSON.parse(raw); } catch (e) { return false; }
+  if (!saved || !saved.playerId) return false;
+  try {
+    const r = await fetch('/api/join', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, playerId: saved.playerId, team: saved.team })
+    });
+    const d = await r.json();
+    if (!d.ok) return false;
+    me = { playerId: d.playerId, team: d.team };
+    S = d;
+    enterRace();
+    initMic();
+    return true;
+  } catch (e) { return false; }
+}
+
+// ---------------------------------------------------------------- 마이크
+function setMic(kind, msg) {
+  const st = $('micSt');
+  st.className = 'st ' + kind;
+  st.textContent = kind === 'ok' ? '마이크 켜짐' : (kind === 'err' ? '마이크 오류' : '연타 모드');
+  $('micMsg').textContent = msg;
+  $('micBtn').classList.toggle('hidden', kind === 'ok');
+}
+
+let ac = null, analyser = null, buf = null;
+
+async function initMic() {
+  if (micOn) return;
+  const started = performance.now();
+  try {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw { name: 'Unsupported' };
+    }
+    // iOS Safari: AudioContext는 사용자 제스처(버튼 클릭) 안에서 만들고 깨워야 한다
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!ac) ac = new AC();
+    if (ac.state === 'suspended') { try { await ac.resume(); } catch (e2) {} }
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true },
+      video: false
+    });
+    if (ac.state === 'suspended') { try { await ac.resume(); } catch (e2) {} }
+    const src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.smoothingTimeConstant = 0.4;
+    src.connect(analyser);
+    buf = new Float32Array(analyser.fftSize);
+    micOn = true;
+    setMic('ok', '소리를 질러 주세요');
+  } catch (e) {
+    micOn = false;
+    let msg = '마이크를 쓸 수 없어요 → 연타 버튼을 쓰세요';
+    if (e && e.name === 'NotAllowedError') msg = '마이크 권한이 거부됐어요 → 연타 버튼을 쓰세요';
+    else if (e && (e.name === 'NotFoundError' || e.name === 'DevicesNotFoundError')) msg = '마이크를 찾지 못했어요 → 연타 버튼을 쓰세요';
+    else if (e && e.name === 'NotReadableError') msg = '다른 앱이 마이크를 쓰고 있어요 → 연타 버튼';
+    else if (!window.isSecureContext) msg = 'HTTPS가 아니어서 마이크가 막혔어요 → 연타 버튼';
+    setMic('warn', msg);
+    if (window.console) console.warn('[mic]', e && e.name, e && e.message, 'secure=' + window.isSecureContext, Math.round(performance.now() - started) + 'ms');
+  }
+}
+
+$('micBtn').onclick = () => {
+  if (ac && ac.state === 'suspended') ac.resume();
+  initMic();
+};
+
+// 음량 → 0~1. 주변 소음(바닥)을 재서 빼 준다.
+//  행사장 음악·웅성거림이 크면 그 소리만으로 말이 달리는 걸 막기 위함.
+let floorDb = -60, floorSamples = [];
+function audioLoop() {
+  if (micOn && analyser && buf) {
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+    const rms = Math.sqrt(sum / buf.length);
+    const db = 20 * Math.log10(rms + 1e-9);
+
+    // 최근 2.5초의 가장 조용한 순간을 '바닥 소음'으로 본다 (음악·웅성거림 무시)
+    floorSamples.push(db);
+    if (floorSamples.length > 150) floorSamples.shift();
+    floorDb = Math.min.apply(null, floorSamples);
+    floorDb = Math.max(-70, Math.min(-20, floorDb));   // 마이크 자체 잡음/과보정 방지
+    window.__micDb = db; window.__floorDb = floorDb;
+
+    let lv = (db - floorDb - 6) / 26;
+    lv = Math.max(0, Math.min(1, lv));
+    lv = Math.pow(lv, 0.85);
+    window.__maxLevel = Math.max(window.__maxLevel || 0, lv);
+    micLevel = lv > micLevel ? lv : micLevel * 0.7 + lv * 0.3;
+    if (micLevel > 0.25) soundSeen = performance.now();
+    accSum += micLevel; accN++;
+  } else {
+    micLevel *= 0.9;
+  }
+  $('meterFill').style.width = (micLevel * 100).toFixed(0) + '%';
+  $('lvPct').textContent = Math.round(micLevel * 100);
+  requestAnimationFrame(audioLoop);
+}
+requestAnimationFrame(audioLoop);
+
+// 무음 감지 안내
+setInterval(() => {
+  if (!micOn || !joined) return;
+  if (S && S.phase === 'racing' && performance.now() - soundSeen > 5000 && micLevel < 0.08) {
+    setMic('warn', '소리가 안 들려요. 마이크를 확인하거나 연타 버튼을 쓰세요');
+  }
+}, 2000);
+
+// ---------------------------------------------------------------- 연타
+let tapFlash = 0;
+function doTap(ev) {
+  if (ev && ev.cancelable) ev.preventDefault();
+  tapped++;
+  tapFlash = 0.22;  if (navigator.vibrate) navigator.vibrate(12);
+  const b = $('tapBtn');
+  b.style.transform = 'scale(.96)';
+  setTimeout(() => { b.style.transform = ''; }, 60);
+}
+const tapBtn = $('tapBtn');
+tapBtn.addEventListener('pointerdown', doTap);
+tapBtn.addEventListener('touchstart', (e) => { e.preventDefault(); }, { passive: false });
+tapBtn.addEventListener('keydown', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); doTap(e); } });
+
+// ---------------------------------------------------------------- 통신
+function setNet(ok) {
+  const el = $('net');
+  el.textContent = ok ? '연결됨' : '연결 끊김';
+  el.style.color = ok ? '#35d07f' : '#ff5a6e';
+}
+
+async function send() {
+  if (!me) { setTimeout(send, 250); return; }
+  const level = accN ? accSum / accN : 0;
+  const taps = tapped;
+  accSum = 0; accN = 0; tapped = 0;
+  try {
+    const r = await fetch('/api/tick', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, playerId: me.playerId, level, taps })
+    });
+    const d = await r.json();
+    setNet(true);
+    if (d.needJoin) { localStorage.removeItem(STORE); me = null; joined = false; $('raceScreen').classList.add('hidden'); $('joinScreen').classList.remove('hidden'); loadTeams(); }
+    else { S = d; if (d.team != null && d.team !== me.team) { me.team = d.team; localStorage.setItem(STORE, JSON.stringify(me)); } render(); }
+  } catch (e) {
+    setNet(false);
+  }
+  setTimeout(send, 250);
+}
+
+function startLoops() {
+  send();
+}
+
+function render() {
+  if (!S || !S.teams || me == null) return;
+  const t = S.teams[me.team];
+  if (!t) return;
+
+  $('myProg').textContent = t.members + '명';
+  $('myTeam').querySelector('.nm').textContent = t.name + ' · 내 팀';
+  $('teamPct').textContent = Math.round((t.progress / (S.track || 100)) * 100) + '%';
+  $('teamFill').style.width = ((t.progress / (S.track || 100)) * 100).toFixed(1) + '%';
+  $('teamFill').style.background = t.color;
+  $('rankNum').textContent = t.rank + '위';
+  $('rankSub').textContent = '현재 우리 팀 순위 · ' + S.teams.length + '팀 중';
+
+  const tc = $('timeChip');
+  if (S.phase === 'racing' || S.phase === 'finished') {
+    tc.classList.remove('hidden');
+    tc.textContent = S.phase === 'racing'
+      ? Math.max(0, S.duration - S.elapsed).toFixed(1) + 's'
+      : (t.finished ? '결승 ' + t.finishTime.toFixed(2) + 's' : '종료');
+  } else {
+    tc.classList.add('hidden');
+  }
+
+  const w = $('waitMsg');
+  if (S.phase === 'lobby') {
+    w.classList.remove('hidden');
+    w.innerHTML = '진행자가 <b>시작</b>을 누르면 출발합니다';
+  } else if (S.phase === 'countdown') {
+    w.classList.remove('hidden');
+    w.innerHTML = '<b>' + Math.ceil(S.countdown) + '</b> … 준비!';
+  } else {
+    w.classList.add('hidden');
+  }
+
+  // 결과 오버레이
+  const key = S.phase + ':' + S.raceNo;
+  if (lastOverlay !== key) {
+    lastOverlay = key;
+    if (S.phase === 'finished') showResult();
+    else hideOverlay();
+  }
+}
+
+function showResult() {
+  const t = S.teams[me.team];
+  const win = S.winner === me.team;
+  const o = $('overlay');
+  o.classList.remove('hidden');
+  o.innerHTML =
+    '<div class="winner" style="--c:' + t.color + '">' +
+      '<div class="crown">' + (win ? '🏆' : '🎉') + '</div>' +
+      '<div class="wlabel">' + (win ? '우승!' : '결과') + '</div>' +
+      '<div class="wname" style="font-size:clamp(38px,13vw,72px)">' + t.rank + '위</div>' +
+      '<div class="wsub">' + escapeHtml(t.name) + ' · 진행자가 다시 시작하면 또 달립니다</div>' +
+    '</div>';
+  setTimeout(() => { o.classList.add('hidden'); o.innerHTML = ''; }, 5000);
+}
+function hideOverlay() {
+  const o = $('overlay');
+  o.classList.add('hidden');
+  o.innerHTML = '';
+}
+
+// 화면 꺼짐 방지
+let wakeLock = null;
+async function requestWakeLock() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => {});
+    }
+  } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && joined) {
+    requestWakeLock();
+    if (ac && ac.state === 'suspended') ac.resume();
+  }
+});
+
+// ---------------------------------------------------------------- 시작
+(async function boot() {
+  const s = await loadTeams();
+  if (!s) {
+    setTimeout(boot, 2000);
+    return;
+  }
+  const ok = await rejoin();
+  if (!ok) {
+    setInterval(loadTeams, 1500);   // 팀 인원수 갱신
+  }
+})();
+</script>
+</body>
+</html>

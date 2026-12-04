@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+실제 브라우저(Chromium)로 진행자 화면 + 참가자 화면을 띄워 확인하는 테스트.
+서버를 이 스크립트가 직접 띄우고 끝나면 내린다.
+
+  python3 test/browser_test.py
+
+확인 항목
+ 1. 진행자 화면: 5레인 생성, QR 그려짐, 시작/카운트다운/우승 오버레이
+ 2. 참가자 화면(390px 폭): 레이아웃 넘침 없음, 팀 선택 → 입장, 마이크 권한(grant) 동작
+ 3. 연타(키보드) 로 진행도가 실제로 오르는지
+ 4. 페이지 자바스크립트 오류 없음
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SHOTS = os.path.join(HERE, "screens")
+PORT = 8765
+BASE = "http://127.0.0.1:%d" % PORT
+
+from playwright.sync_api import sync_playwright
+
+results = []
+console_errors = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, bool(ok), detail))
+    print(("  통과  " if ok else "  실패  ") + name + (("   [" + str(detail) + "]") if detail else ""))
+
+
+def api(path, obj=None):
+    data = json.dumps(obj).encode() if obj is not None else None
+    req = urllib.request.Request(BASE + path, data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
+
+
+def wait_server():
+    for _ in range(60):
+        try:
+            urllib.request.urlopen(BASE + "/healthz", timeout=1).read()
+            return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def main():
+    os.makedirs(SHOTS, exist_ok=True)
+    server = subprocess.Popen([sys.executable, os.path.join(ROOT, "server.py"), "--port", str(PORT)],
+                              cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if not wait_server():
+        print("서버가 뜨지 않음")
+        server.kill()
+        return 1
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(args=[
+                "--use-fake-ui-for-media-stream",
+                "--use-fake-device-for-media-stream",
+                "--autoplay-policy=no-user-gesture-required",
+            ])
+            # 첫 화면에서 실제로 경기를 여는 흐름
+            home = browser.new_context(viewport={"width": 1280, "height": 800})
+            hp = home.new_page()
+            hp.on("pageerror", lambda e: console_errors.append("HOME pageerror: " + str(e)))
+            hp.goto(BASE + "/")
+            hp.wait_for_timeout(500)
+            hp.screenshot(path=os.path.join(SHOTS, "0_home.png"))
+            hp.click("#createBtn")
+            hp.wait_for_url("**/host?room=*", timeout=8000)
+            check("첫 화면에서 경기 열기 → 진행자 화면", "/host?room=" in hp.url, hp.url.split("/")[-1])
+            home.close()
+
+            room = api("/api/room", {"teams": 5})
+            code, key = room["room"], room["key"]
+            api("/api/admin", {"room": code, "key": key, "action": "duration", "value": 14})
+            print("방:", code)
+
+            # ---------------- 진행자 화면 ----------------
+            hctx = browser.new_context(viewport={"width": 1600, "height": 900})
+            host = hctx.new_page()
+            host.on("console", lambda m: console_errors.append("HOST " + m.type + ": " + m.text)
+                    if m.type == "error" else None)
+            host.on("pageerror", lambda e: console_errors.append("HOST pageerror: " + str(e)))
+            host.goto(BASE + "/host?room=%s&k=%s" % (code, key))
+            host.wait_for_selector(".lane", timeout=8000)
+            host.wait_for_timeout(800)
+            check("진행자 화면 레인 5개", host.locator(".lane").count() == 5,
+                  host.locator(".lane").count())
+            check("방 코드 표시", host.inner_text("#code") == code, host.inner_text("#code"))
+            qr_el = host.locator("#qr canvas, #qr img").count()
+            check("QR 코드 렌더", qr_el > 0 and host.locator("#qr").bounding_box()["width"] > 120,
+                  host.locator("#qr").bounding_box())
+            check("localhost 안내 표시", not host.locator("#qrNote").is_hidden())
+            host.screenshot(path=os.path.join(SHOTS, "1_host_lobby.png"))
+
+            # ---------------- 참가자 화면 (390px) ----------------
+            players = []
+            for idx, team in enumerate([0, 0, 1, 1, 2, 3, 4, 4]):
+                ctx = browser.new_context(viewport={"width": 390, "height": 844},
+                                          is_mobile=True, has_touch=True,
+                                          device_scale_factor=3,
+                                          user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+                                                     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+                pg = ctx.new_page()
+                pg.on("console", lambda m, i=idx: console_errors.append("P%d %s: %s" % (i, m.type, m.text))
+                      if m.type == "error" else None)
+                pg.on("pageerror", lambda e, i=idx: console_errors.append("P%d pageerror: %s" % (i, e)))
+                pg.goto(BASE + "/play?room=" + code)
+                pg.wait_for_selector(".team-btn", timeout=8000)
+                if idx == 0:
+                    pg.screenshot(path=os.path.join(SHOTS, "0b_player_join.png"))
+                btns = pg.locator(".team-btn")
+                btns.nth(team).click()
+                pg.wait_for_selector("#raceScreen:not(.hidden)", timeout=5000)
+                players.append({"page": pg, "ctx": ctx, "team": team})
+
+            p0 = players[0]["page"]
+            p0.wait_for_timeout(1200)
+            check("참가자 8명 서버 집계", api("/api/state?room=" + code)["players"] == 8,
+                  api("/api/state?room=" + code)["players"])
+            check("팀별 인원 2칸 확인",
+                  [t["members"] for t in api("/api/state?room=" + code)["teams"]] == [2, 2, 1, 1, 2],
+                  [t["members"] for t in api("/api/state?room=" + code)["teams"]])
+
+            # 390px 레이아웃
+            ov = p0.evaluate("({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
+                             "sh: document.documentElement.scrollHeight, ih: window.innerHeight})")
+            check("390px 가로 넘침 없음", ov["sw"] <= ov["iw"] + 1, ov)
+            tapbox = p0.locator("#tapBtn").bounding_box()
+            check("연타 버튼이 화면 안에 있음", tapbox and tapbox["y"] + tapbox["height"] <= ov["ih"] + 1,
+                  tapbox)
+            check("진행 바 2줄(팀/목소리) 표시", p0.locator(".prog-row").count() == 2)
+            p0.screenshot(path=os.path.join(SHOTS, "2_player_joined.png"))
+
+            # 작은 폰(360x640)에서도 깨지지 않는지
+            small = players[-1]["page"]
+            small.set_viewport_size({"width": 360, "height": 640})
+            small.wait_for_timeout(400)
+            ov2 = small.evaluate("({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
+                                "sh: document.documentElement.scrollHeight, ih: window.innerHeight})")
+            check("360px 가로 넘침 없음", ov2["sw"] <= ov2["iw"] + 1, ov2)
+            check("360px 에서 연타 버튼 보임",
+                  small.locator("#tapBtn").bounding_box()["y"] + small.locator("#tapBtn").bounding_box()["height"] <= ov2["sh"] + 1,
+                  ov2)
+            small.screenshot(path=os.path.join(SHOTS, "2b_player_360.png"))
+            small.set_viewport_size({"width": 390, "height": 844})
+
+            # 새로고침해도 같은 팀으로 복귀
+            before = api("/api/state?room=" + code)["players"]
+            p0.reload()
+            p0.wait_for_selector("#raceScreen:not(.hidden)", timeout=6000)
+            check("새로고침 후 자동으로 경기 화면 복귀", True)
+            check("새로고침 후 인원이 늘지 않음", api("/api/state?room=" + code)["players"] == before,
+                  api("/api/state?room=" + code)["players"])
+
+            # 마이크 (가짜 장치)
+            mic_on = p0.evaluate("window.micOn === true || (typeof micOn !== 'undefined' && micOn === true)")
+            check("마이크 스트림 열림(가짜 장치)", mic_on, p0.inner_text("#micSt"))
+            p0.wait_for_timeout(2500)
+            lvl = p0.evaluate("(typeof micLevel !== 'undefined') ? micLevel : -1")
+            mx = p0.evaluate("window.__maxLevel || 0")
+            fl = p0.evaluate("window.__floorDb")
+            check("마이크 음량이 잡힘(가짜 장치 톤)", mx > 0.05, "max %.2f / 현재 %.2f / 바닥 %.0fdB" % (mx, lvl, fl or 0))
+
+            # ---------------- 경기 ----------------
+            host.click("#startBtn")
+            host.wait_for_timeout(700)
+            check("카운트다운 표시", not host.locator("#overlay").is_hidden(),
+                  host.inner_text("#overlay")[:12])
+            host.screenshot(path=os.path.join(SHOTS, "3_host_countdown.png"))
+
+            host.wait_for_timeout(2800)
+            st = api("/api/state?room=" + code)
+            check("경기 진행(racing)", st["phase"] == "racing", st["phase"])
+            host.screenshot(path=os.path.join(SHOTS, "4_host_racing.png"))
+
+            # 3팀(사람 1명)은 연타만, 나머지는 마이크(가짜 장치) 소리
+            tapper = players[4]["page"]  # team 2
+            tapper.focus("#tapBtn")
+            for _ in range(40):
+                tapper.keyboard.press(" ")
+                time.sleep(0.02)
+            host.wait_for_timeout(1200)
+            st = api("/api/state?room=" + code)
+            p2 = st["teams"][2]["progress"]
+            check("연타로 말이 전진", p2 > 1.0, "3팀 %.1fm" % p2)
+
+            p0.screenshot(path=os.path.join(SHOTS, "5_player_racing.png"))
+
+            # 결승/우승 오버레이
+            host.wait_for_selector(".winner", timeout=35000)
+            st = api("/api/state?room=" + code)
+            check("경기 종료 판정", st["phase"] == "finished", st["phase"])
+            check("우승 팀 존재", st["winner"] is not None, st["teams"][st["winner"]]["name"])
+            host.wait_for_timeout(900)
+            host.screenshot(path=os.path.join(SHOTS, "6_host_winner.png"))
+            check("참가자 화면에 결과 표시", not p0.locator("#overlay").is_hidden(),
+                  p0.inner_text("#overlay")[:20].replace("\n", " "))
+            p0.screenshot(path=os.path.join(SHOTS, "6b_player_result.png"))
+
+            # 파일 크기 줄이기용 추가 캡쳐(1280x720 발표 해상도)
+            host.set_viewport_size({"width": 1280, "height": 720})
+            host.wait_for_timeout(600)
+            host.screenshot(path=os.path.join(SHOTS, "7_host_1280.png"))
+
+            # ---------------- 리셋 ----------------
+            host.click("#ovClose")
+            host.wait_for_timeout(300)
+            check("우승 화면 닫기", host.locator("#overlay").is_hidden())
+            host.click("#resetBtn")
+            host.wait_for_timeout(500)
+            st = api("/api/state?room=" + code)
+            check("리셋 후 lobby", st["phase"] == "lobby", st["phase"])
+            check("리셋 후 진행도 0", all(t["progress"] == 0 for t in st["teams"]))
+
+            # 마이크 권한을 거부했을 때 안내가 뜨는지
+            dctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+            dctx.add_init_script("""
+              Object.defineProperty(navigator, 'mediaDevices', {
+                value: { getUserMedia: () => Promise.reject(Object.assign(new Error('denied'), {name: 'NotAllowedError'})) }
+              });
+            """)
+            dp = dctx.new_page()
+            dp.goto(BASE + "/play?room=" + code)
+            dp.wait_for_selector(".team-btn")
+            dp.locator(".team-btn").nth(1).click()
+            dp.wait_for_selector("#raceScreen:not(.hidden)")
+            dp.wait_for_timeout(700)
+            txt = dp.inner_text("#micSt") + " / " + dp.inner_text("#micMsg")
+            check("마이크 거부 시 연타 안내", "연타" in txt, txt)
+            check("마이크 거부 시 다시 시도 버튼", not dp.locator("#micBtn").is_hidden())
+            dp.keyboard.press("Tab")
+            dp.locator("#tapBtn").focus()
+            for _ in range(12):
+                dp.keyboard.press(" ")
+            dp.wait_for_timeout(300)
+            dctx.close()
+
+            for pl in players:
+                pl["ctx"].close()
+            hctx.close()
+            browser.close()
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=5)
+        except Exception:
+            server.kill()
+
+    print("\n--- 브라우저 콘솔 오류 ---")
+    if console_errors:
+        for e in console_errors[:20]:
+            print("  ", e)
+    else:
+        print("   없음")
+    check("자바스크립트 오류 없음", len(console_errors) == 0, len(console_errors))
+
+    fails = sum(1 for _, ok, _ in results if not ok)
+    print("\n결과: %d/%d 통과" % (len(results) - fails, len(results)))
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

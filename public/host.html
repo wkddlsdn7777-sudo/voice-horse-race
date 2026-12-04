@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>연말 음성 경마 · 진행자</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏇</text></svg>">
+<script src="/vendor/qrcodejs.min.js"></script>
+</head>
+<body class="host">
+<div class="lights" id="lights"></div>
+
+<header class="top">
+  <div class="brand">🏇 연말 음성 경마 <span class="tag">2026 YEAR-END</span></div>
+  <div class="meta"><span class="dot" id="dot"></span><span id="pcount">0명 접속</span></div>
+  <div class="codebox">방 코드 <b id="code">----</b></div>
+</header>
+
+<main class="stage">
+  <section class="track-wrap">
+    <div class="lane-scale"><span>출발</span><span>50m</span><span>결승</span></div>
+    <div class="lanes" id="lanes"></div>
+    <div class="status" id="status">
+      <span id="statusText">참가자를 기다리는 중…</span>
+      <span class="clock" id="clock">0.0s</span>
+    </div>
+  </section>
+
+  <aside class="side">
+    <div class="qr-card">
+      <div class="qr-title">휴대폰 카메라로 QR</div>
+      <div id="qr"></div>
+      <div class="qr-url" id="joinUrl" title="눌러서 주소 바꾸기"></div>
+      <div class="qr-note hidden" id="qrNote"></div>
+    </div>
+    <div class="teams-card">
+      <h3>참가 현황</h3>
+      <div id="teamList"></div>
+    </div>
+    <div class="controls">
+      <button class="btn primary" id="startBtn">시작</button>
+      <button class="btn" id="resetBtn">리셋</button>
+    </div>
+    <div class="hint">Space: 시작 · R: 리셋 · 팀 이름은 눌러서 수정<br>마이크가 막히면 참가자 화면의 연타 버튼으로도 달립니다.</div>
+  </aside>
+</main>
+
+<div class="overlay hidden" id="overlay"></div>
+<canvas id="confetti" class="hidden"></canvas>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+const ROOM = (qs.get('room') || '').toUpperCase();
+const KEY = qs.get('k') || '';
+const COLOR = ['#ff3b5c', '#3b82f6', '#22c55e', '#facc15', '#a855f7', '#06b6d4'];
+
+// 배경 전구
+(function () {
+  const box = $('lights');
+  for (let i = 0; i < 70; i++) {
+    const s = document.createElement('i');
+    s.style.left = Math.random() * 100 + '%';
+    s.style.top = Math.random() * 100 + '%';
+    s.style.animationDelay = (Math.random() * 4).toFixed(2) + 's';
+    s.style.animationDuration = (3 + Math.random() * 5).toFixed(2) + 's';
+    box.appendChild(s);
+  }
+})();
+
+if (!ROOM) {
+  document.body.innerHTML = '<div class="landing" style="padding-top:20vh"><h1>방 코드가 없어요</h1><p class="sub">첫 화면에서 경기를 열어 주세요.</p><a class="btn" href="/">처음으로</a></div>';
+  throw new Error('no room');
+}
+$('code').textContent = ROOM;
+
+let S = null;               // 마지막 서버 상태
+let lanes = [];             // 레인 DOM 참조
+let pos = [];               // 화면상 말 위치(보간)
+let speed = [];             // 화면상 속도 표시용
+let shownRace = -1;
+let overlayMode = '';
+let goUntil = 0;
+
+// ---------------------------------------------------------------- QR
+function makeJoinUrl(base) {
+  return base.replace(/\/+$/, '') + '/play?room=' + ROOM;
+}
+let joinBase = location.origin;
+function drawQR() {
+  const url = makeJoinUrl(joinBase);
+  $('joinUrl').textContent = url;
+  const box = $('qr');
+  box.innerHTML = '';
+  new QRCode(box, {
+    text: url,
+    width: 560,
+    height: 560,
+    colorDark: '#0b0a12',
+    colorLight: '#ffffff',
+    correctLevel: QRCode.CorrectLevel.M
+  });
+}
+drawQR();
+
+$('joinUrl').onclick = () => {
+  const v = prompt('QR에 넣을 접속 주소 (예: https://내주소.trycloudflare.com)', joinBase);
+  if (v && v.trim()) { joinBase = v.trim(); drawQR(); }
+};
+
+// localhost로 열었으면 폰에서 못 들어온다는 걸 알려 준다
+(async function checkLocal() {
+  const host = location.hostname;
+  const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  if (!isLocal) return;
+  try {
+    const r = await fetch('/api/net');
+    const d = await r.json();
+    if (d.ok && d.lan && d.lan.length) {
+      joinBase = 'http://' + d.lan[0] + ':' + d.port;
+      drawQR();
+      $('qrNote').classList.remove('hidden');
+      $('qrNote').innerHTML = '지금 ' + host + ' 주소라 폰에서는 안 열려요. 같은 와이파이의 <b>' + d.lan[0] + '</b> 주소로 QR을 만들었습니다.<br>마이크는 HTTPS에서만 동작합니다(연타 버튼은 그대로 동작).';
+    }
+  } catch (e) {}
+})();
+
+// ---------------------------------------------------------------- 레인
+function buildLanes(n) {
+  const box = $('lanes');
+  box.innerHTML = '';
+  lanes = []; pos = []; speed = [];
+  for (let i = 0; i < n; i++) {
+    const el = document.createElement('div');
+    el.className = 'lane';
+    el.style.setProperty('--c', COLOR[i % COLOR.length]);
+    el.innerHTML =
+      '<div class="lane-badge">' +
+        '<span class="lane-rank">-</span>' +
+        '<span class="lane-name" contenteditable="true" spellcheck="false"></span>' +
+        '<span class="lane-members">0</span>' +
+      '</div>' +
+      '<div class="lane-track"><div class="lane-fill"></div>' +
+        '<div class="runner"><span class="horse">🐎</span></div>' +
+      '</div>' +
+      '<div class="lane-pct">0%</div>';
+    box.appendChild(el);
+    const nameEl = el.querySelector('.lane-name');
+    nameEl.dataset.team = i;
+    nameEl.addEventListener('blur', () => renameTeam(i, nameEl.textContent));
+    nameEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); nameEl.blur(); } });
+    lanes.push({
+      el,
+      rank: el.querySelector('.lane-rank'),
+      name: nameEl,
+      members: el.querySelector('.lane-members'),
+      fill: el.querySelector('.lane-fill'),
+      runner: el.querySelector('.runner'),
+      pct: el.querySelector('.lane-pct')
+    });
+    pos.push(0); speed.push(0);
+  }
+  rebuildTeamList(n);
+}
+
+function rebuildTeamList(n) {
+  const box = $('teamList');
+  box.innerHTML = '';
+  for (let i = 0; i < n; i++) {
+    const d = document.createElement('div');
+    d.className = 'team-line';
+    d.style.setProperty('--c', COLOR[i % COLOR.length]);
+    d.innerHTML = '<span class="sw"></span><span class="nm"></span><span class="cnt">0</span>';
+    box.appendChild(d);
+  }
+}
+
+async function renameTeam(i, name) {
+  const nm = (name || '').trim().slice(0, 12);
+  if (!nm || !KEY) return;
+  try {
+    await fetch('/api/admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, key: KEY, action: 'rename', team: i, name: nm })
+    });
+  } catch (e) {}
+}
+
+// ---------------------------------------------------------------- 폴링
+function conn(ok) { $('dot').classList.toggle('on', !!ok); }
+
+async function poll() {
+  try {
+    const r = await fetch('/api/state?room=' + ROOM, { cache: 'no-store' });
+    if (!r.ok) throw new Error('http ' + r.status);
+    S = await r.json();
+    conn(true);
+    paint(S);
+  } catch (e) {
+    conn(false);
+  }
+  setTimeout(poll, 200);
+}
+poll();
+
+// ---------------------------------------------------------------- 그리기
+function paint(s) {
+  if (!s || !s.teams) return;
+  if (lanes.length !== s.teams.length) buildLanes(s.teams.length);
+
+  $('pcount').textContent = s.players + '명 접속';
+
+  const order = s.order || [];
+  s.teams.forEach((t, i) => {
+    const L = lanes[i];
+    L.rank.textContent = s.phase === 'lobby' ? '–' : (t.finished ? '🏁' : t.rank);
+    if (document.activeElement !== L.name && L.name.textContent !== t.name) L.name.textContent = t.name;
+    L.members.textContent = t.members ? t.members + '명' : '—';
+    L.el.classList.toggle('done', t.finished);
+
+    const tl = $('teamList').children[i];
+    if (tl) {
+      tl.querySelector('.nm').textContent = t.name;
+      tl.querySelector('.cnt').textContent = t.members + '명';
+    }
+  });
+
+  $('clock').textContent = (s.phase === 'racing' ? s.elapsed : (s.phase === 'finished' ? Math.min(s.elapsed, s.duration) : 0)).toFixed(1) + 's';
+
+  const st = $('statusText');
+  if (s.phase === 'lobby') {
+    st.innerHTML = s.players ? '<b>' + s.players + '명</b> 준비 완료 · 시작 버튼을 누르세요' : 'QR을 찍거나 방 코드 <b>' + ROOM + '</b> 로 입장하세요';
+    $('startBtn').textContent = '시작';
+    $('startBtn').disabled = s.players === 0;
+  } else if (s.phase === 'countdown') {
+    st.innerHTML = '출발 준비…';
+    $('startBtn').disabled = true;
+    $('startBtn').textContent = '진행 중';
+  } else if (s.phase === 'racing') {
+    st.innerHTML = '🔥 소리 질러! 마이크가 안 되면 연타!';
+    $('startBtn').disabled = true;
+    $('startBtn').textContent = '진행 중';
+  } else {
+    st.innerHTML = '경기 종료 · 다시 하려면 <b>리셋</b> 후 시작';
+    $('startBtn').disabled = false;
+    $('startBtn').textContent = '다시 시작';
+  }
+
+  // 오버레이
+  if (s.phase === 'countdown') {
+    showCountdown(Math.ceil(s.countdown));
+  } else if (s.phase === 'racing') {
+    if (overlayMode === 'countdown') {
+      if (!goUntil) { goUntil = performance.now() + 700; showGo(); }
+      else if (performance.now() > goUntil) { hideOverlay(); goUntil = 0; }
+    } else if (overlayMode === 'winner') {
+      hideOverlay();
+    }
+  } else if (s.phase === 'finished') {
+    if (shownRace !== s.raceNo) { shownRace = s.raceNo; showWinner(s); }
+  } else if (s.phase === 'lobby') {
+    if (overlayMode === 'winner') hideOverlay();
+  }
+}
+
+function showCountdown(n) {
+  if (overlayMode === 'countdown' && $('overlay').dataset.n === String(n)) return;
+  overlayMode = 'countdown';
+  const o = $('overlay');
+  o.dataset.n = String(n);
+  o.classList.remove('hidden');
+  o.innerHTML = '<div class="count-num">' + (n > 0 ? n : '출발!') + '</div>';
+}
+function showGo() {
+  overlayMode = 'countdown';
+  const o = $('overlay');
+  o.dataset.n = 'go';
+  o.classList.remove('hidden');
+  o.innerHTML = '<div class="count-num">출발!</div>';
+}
+function hideOverlay() {
+  overlayMode = '';
+  goUntil = 0;
+  const o = $('overlay');
+  o.dataset.n = '';
+  o.classList.add('hidden');
+  o.innerHTML = '';
+  stopConfetti();
+}
+
+function showWinner(s) {
+  overlayMode = 'winner';
+  const win = s.teams[s.winner];
+  const sorted = s.teams.slice().sort((a, b) => a.rank - b.rank);
+  const podium = sorted.slice(0, 3).map(t =>
+    '<span style="--c:' + t.color + '"><i>' + t.rank + '위</i> ' + escapeHtml(t.name) +
+    (t.finishTime != null ? ' <b style="color:#fff">' + t.finishTime.toFixed(2) + '초</b>' : '') + '</span>'
+  ).join('');
+  const o = $('overlay');
+  o.classList.remove('hidden');
+  o.style.setProperty('--c', win ? win.color : '#ffd166');
+  o.innerHTML =
+    '<div class="winner">' +
+      '<div class="crown">🏆</div>' +
+      '<div class="wlabel">우 승</div>' +
+      '<div class="wname">' + escapeHtml(win ? win.name : '-') + '</div>' +
+      '<div class="podium">' + podium + '</div>' +
+      '<div class="ov-btns">' +
+        '<button class="btn primary" id="ovStart">다시 시작</button>' +
+        '<button class="btn" id="ovClose">닫기</button>' +
+      '</div>' +
+    '</div>';
+  const bs = $('ovStart'), bc = $('ovClose');
+  if (bs) bs.onclick = (ev) => { ev.stopPropagation(); apiReset(); setTimeout(apiStart, 250); };
+  if (bc) bc.onclick = (ev) => { ev.stopPropagation(); hideOverlay(); };
+  startConfetti(win ? win.color : '#ffd166');
+}
+
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ---------------------------------------------------------------- 보간 렌더
+function frame() {
+  if (S && S.teams) {
+    for (let i = 0; i < S.teams.length && i < lanes.length; i++) {
+      const target = S.teams[i].progress;
+      const d = target - pos[i];
+      pos[i] += d * 0.16;
+      const L = lanes[i];
+      const pct = Math.max(0, Math.min(100, (pos[i] / (S.track || 100)) * 100));
+      L.runner.style.left = 'calc((100% - 64px) * ' + (pct / 100).toFixed(4) + ')';
+      L.fill.style.width = pct.toFixed(2) + '%';
+      L.pct.textContent = Math.round(pct) + '%';
+      const moving = Math.abs(d) > 0.02;
+      L.runner.classList.toggle('run', moving);
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------------------------------------------------------------- 조작
+async function admin(action, extra) {
+  if (!KEY) { alert('진행자 키가 없습니다. 첫 화면에서 다시 열어 주세요.'); return; }
+  try {
+    await fetch('/api/admin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(Object.assign({ room: ROOM, key: KEY, action }, extra || {}))
+    });
+    await poll();
+  } catch (e) {}
+}
+
+async function apiStart() {
+  if (!KEY) return;
+  try {
+    await fetch('/api/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, key: KEY })
+    });
+  } catch (e) {}
+  setTimeout(poll, 60);
+}
+async function apiReset() {
+  if (!KEY) return;
+  try {
+    await fetch('/api/reset', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: ROOM, key: KEY })
+    });
+  } catch (e) {}
+  shownRace = -1;
+  hideOverlay();
+  pos = pos.map(() => 0);
+  setTimeout(poll, 60);
+}
+
+$('startBtn').onclick = () => { if (S && (S.phase === 'lobby' || S.phase === 'finished')) { hideOverlay(); apiStart(); } };
+$('resetBtn').onclick = apiReset;
+$('overlay').onclick = () => { if (overlayMode === 'winner') hideOverlay(); };
+
+document.addEventListener('keydown', (e) => {
+  if (e.target.isContentEditable) return;
+  if (e.code === 'Space') { e.preventDefault(); $('startBtn').click(); }
+  if (e.key === 'r' || e.key === 'R') apiReset();
+  if (e.key === 'Escape') hideOverlay();
+});
+
+// ---------------------------------------------------------------- 컨페티
+const cvs = $('confetti');
+const ctx = cvs.getContext('2d');
+let parts = [], confettiOn = false, rafC = 0;
+function sizeCanvas() { cvs.width = innerWidth; cvs.height = innerHeight; }
+addEventListener('resize', sizeCanvas);
+sizeCanvas();
+
+function startConfetti(color) {
+  confettiOn = true;
+  cvs.classList.remove('hidden');
+  parts = [];
+  for (let i = 0; i < 180; i++) {
+    parts.push({
+      x: Math.random() * cvs.width,
+      y: -20 - Math.random() * cvs.height * 0.6,
+      vx: (Math.random() - 0.5) * 1.6,
+      vy: 1.6 + Math.random() * 3.2,
+      r: 3 + Math.random() * 5,
+      rot: Math.random() * Math.PI,
+      vr: (Math.random() - 0.5) * 0.2,
+      c: [color, '#ffd166', '#ffffff', '#ff8fa3', '#7dd3fc'][Math.floor(Math.random() * 5)],
+      a: 0.55 + Math.random() * 0.45
+    });
+  }
+  cancelAnimationFrame(rafC);
+  runConfetti();
+}
+function runConfetti() {
+  if (!confettiOn) return;
+  ctx.clearRect(0, 0, cvs.width, cvs.height);
+  for (const p of parts) {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.02; p.rot += p.vr;
+    ctx.save();
+    ctx.translate(p.x, p.y); ctx.rotate(p.rot);
+    ctx.globalAlpha = p.a; ctx.fillStyle = p.c;
+    ctx.fillRect(-p.r / 2, -p.r / 2, p.r, p.r * 0.6);
+    ctx.restore();
+    if (p.y > cvs.height + 30) { p.y = -20; p.x = Math.random() * cvs.width; }
+  }
+  rafC = requestAnimationFrame(runConfetti);
+}
+function stopConfetti() {
+  confettiOn = false;
+  cancelAnimationFrame(rafC);
+  ctx.clearRect(0, 0, cvs.width, cvs.height);
+  cvs.classList.add('hidden');
+}
+</script>
+</body>
+</html>

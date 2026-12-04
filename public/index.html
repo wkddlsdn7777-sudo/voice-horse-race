@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>연말 음성 경마</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏇</text></svg>">
+</head>
+<body>
+<div class="lights" id="lights"></div>
+<div class="wrap landing">
+  <div class="snow">🏇✨</div>
+  <h1>연말 음성 경마</h1>
+  <p class="sub">소리 지르면 말이 달립니다. 5개 팀, 40초, 한 번의 승부.</p>
+
+  <div class="card">
+    <label>진행자 (프로젝터·노트북 화면)</label>
+    <div class="row">
+      <select id="teams" class="btn" style="flex:0 0 120px">
+        <option value="2">2팀</option>
+        <option value="3">3팀</option>
+        <option value="4">4팀</option>
+        <option value="5" selected>5팀</option>
+        <option value="6">6팀</option>
+      </select>
+      <button class="btn primary" id="createBtn" style="flex:1">새 경기 열기 →</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <label>참가자 (휴대폰) — 방 코드 4자리</label>
+    <div class="row">
+      <input id="codeInput" maxlength="4" placeholder="ABCD" autocomplete="off" autocapitalize="characters">
+      <button class="btn" id="joinBtn">입장</button>
+    </div>
+  </div>
+
+  <div class="steps">
+    <div class="step"><span class="n">1</span><b>진행자 화면 열기</b>노트북·프로젝터에서 큰 화면으로 띄웁니다.</div>
+    <div class="step"><span class="n">2</span><b>QR 찍고 팀 선택</b>참가자는 휴대폰으로 QR을 찍어 팀을 고릅니다.</div>
+    <div class="step"><span class="n">3</span><b>소리 질러!</b>마이크가 안 되면 화면 연타로도 달립니다.</div>
+  </div>
+</div>
+
+<script>
+// 배경 전구
+(function () {
+  const box = document.getElementById('lights');
+  for (let i = 0; i < 60; i++) {
+    const s = document.createElement('i');
+    s.style.left = Math.random() * 100 + '%';
+    s.style.top = Math.random() * 100 + '%';
+    s.style.animationDelay = (Math.random() * 4).toFixed(2) + 's';
+    s.style.animationDuration = (3 + Math.random() * 4).toFixed(2) + 's';
+    box.appendChild(s);
+  }
+})();
+
+const $ = (id) => document.getElementById(id);
+
+$('createBtn').onclick = async () => {
+  const btn = $('createBtn');
+  btn.disabled = true;
+  btn.textContent = '여는 중…';
+  try {
+    const r = await fetch('/api/room', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ teams: +$('teams').value })
+    });
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error);
+    location.href = `/host?room=${d.room}&k=${d.key}`;
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '새 경기 열기 →';
+    alert('경기방을 열지 못했어요. 서버가 켜져 있는지 확인해 주세요.\n' + e.message);
+  }
+};
+
+$('joinBtn').onclick = () => {
+  const c = ($('codeInput').value || '').trim().toUpperCase();
+  if (c.length < 4) { $('codeInput').focus(); return; }
+  location.href = '/play?room=' + c;
+};
+$('codeInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('joinBtn').click(); });
+</script>
+</body>
+</html>
