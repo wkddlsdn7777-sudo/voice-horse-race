@@ -12,6 +12,7 @@
 <div class="lights" id="lights"></div>
 <div class="p-top">
   <span class="chip">방 <b id="code">----</b></span>
+  <span class="chip title hidden" id="eventTitle"></span>
   <span class="spacer"></span>
   <span class="chip hidden" id="timeChip">0.0s</span>
   <span class="chip" id="net">연결 중…</span>
@@ -101,6 +102,7 @@ async function loadTeams() {
     if (!s.ok) throw 0;
     teamInfo = s.teams;
     S = s;
+    paintEventTitle(s);
     renderTeamGrid(s.teams);
     setNet(true);
     return s;
@@ -110,9 +112,20 @@ async function loadTeams() {
   }
 }
 
+function paintEventTitle(s) {
+  const et = $('eventTitle');
+  const title = s && s.title ? s.title : '';
+  if (title) {
+    et.classList.remove('hidden');
+    if (et.textContent !== title) et.textContent = title;
+  } else {
+    et.classList.add('hidden');
+  }
+}
+
 function renderTeamGrid(teams) {
   const box = $('teamGrid');
-  const sig = teams.map(t => t.name + t.members).join('|');
+  const sig = teams.map(t => t.name + t.members + ':' + t.logoVer).join('|');
   if (box.dataset.sig === sig) return;
   box.dataset.sig = sig;
   box.innerHTML = '';
@@ -120,7 +133,11 @@ function renderTeamGrid(teams) {
     const b = document.createElement('button');
     b.className = 'team-btn' + (teams.length % 2 === 1 && idx === teams.length - 1 ? ' wide' : '');
     b.style.setProperty('--c', t.color);
-    b.innerHTML = escapeHtml(t.name) + '<small>' + t.members + '명 참여 중</small>';
+    b.innerHTML = (t.hasLogo
+        ? '<img class="tlogo" alt="" src="/api/logo?room=' + encodeURIComponent(ROOM) +
+          '&team=' + t.id + '&v=' + t.logoVer + '">'
+        : '') +
+      escapeHtml(t.name) + '<small>' + t.members + '명 참여 중</small>';
     b.onclick = () => pickTeam(t.id);
     box.appendChild(b);
   });
@@ -330,6 +347,8 @@ function render() {
   if (!S || !S.teams || me == null) return;
   const t = S.teams[me.team];
   if (!t) return;
+
+  paintEventTitle(S);
 
   $('myProg').textContent = t.members + '명';
   $('myTeam').querySelector('.nm').textContent = t.name + ' · 내 팀';

@@ -13,7 +13,9 @@
  4. 3D 경기장: WebGL 캔버스가 실제로 그려지는지, 말이 전진하는지, 다리 관절이 움직이는지,
     말이 화면 밖으로 나가지 않는지, fps
  5. 효과음: 시작 클릭으로 AudioContext가 깨어나는지, 카운트다운/말발굽/팡파레가 울리는지, 음소거 토글
- 6. 페이지 자바스크립트 오류 없음
+ 6. 판매용 커스텀: 행사 이름 변경(상단·3D 현수막), 팀 사진 업로드 → 참가 현황 썸네일·팀 버튼·3D 배지,
+    사진 지우기, 이용권 PIN(무료 체험 2팀/PIN 없이·틀리게·맞게)
+ 7. 페이지 자바스크립트 오류 없음
 """
 import json
 import os
@@ -27,6 +29,8 @@ ROOT = os.path.dirname(HERE)
 SHOTS = os.path.join(HERE, "screens")
 PORT = 8765
 BASE = "http://127.0.0.1:%d" % PORT
+sys.path.insert(0, HERE)
+from pngutil import make_png  # noqa: E402
 
 from playwright.sync_api import sync_playwright
 
@@ -62,19 +66,31 @@ def api(path, obj=None):
 
 
 def wait_server():
+    return wait_server_at(BASE)
+
+
+def wait_server_at(base):
     for _ in range(60):
         try:
-            urllib.request.urlopen(BASE + "/healthz", timeout=1).read()
+            urllib.request.urlopen(base + "/healthz", timeout=1).read()
             return True
         except Exception:
             time.sleep(0.2)
     return False
 
 
+def start_server(port, env_extra=None):
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    return subprocess.Popen([sys.executable, os.path.join(ROOT, "server.py"), "--port", str(port)],
+                            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+
 def main():
     os.makedirs(SHOTS, exist_ok=True)
-    server = subprocess.Popen([sys.executable, os.path.join(ROOT, "server.py"), "--port", str(PORT)],
-                              cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    server = start_server(PORT)
+    pin_server = None
     if not wait_server():
         print("서버가 뜨지 않음")
         server.kill()
@@ -122,6 +138,9 @@ def main():
             check("localhost 안내 표시", not host.locator("#qrNote").is_hidden())
             check("점수판 이름 편집칸 5개", host.locator(".lane-name[contenteditable='true']").count() == 5,
                   host.locator(".lane-name[contenteditable='true']").count())
+            host.wait_for_function("window.RaceAudio && window.RaceAudio.state", timeout=8000)
+            check("시작 전에는 오디오 꺼져 있음", host.evaluate("window.RaceAudio.state") == "none",
+                  host.evaluate("window.RaceAudio.state"))
 
             # ---------- 3D 경기장 ----------
             host.wait_for_function("window.RACE3D && window.RACE3D.ready", timeout=15000)
@@ -132,6 +151,59 @@ def main():
                   (r3["calls"], r3["triangles"], r3["pixelRatio"]))
             check("3D 말 5마리 생성", r3["horses"] == 5, r3["horses"])
             check("소프트웨어 렌더 안내 숨김", host.locator("#sceneNote").is_hidden())
+
+            # ---------- 판매용 커스텀 1: 행사 이름 ----------
+            host.fill("#eventTitle", "OO팀 2026 송년회")
+            host.press("#eventTitle", "Enter")
+            host.wait_for_timeout(800)
+            st0 = api("/api/state?room=" + code)
+            check("진행자 화면에서 행사 이름 바꿈", st0.get("title") == "OO팀 2026 송년회", st0.get("title"))
+            check("행사 이름이 상단에 표시", host.inner_text("#eventTitle") == "OO팀 2026 송년회",
+                  host.inner_text("#eventTitle"))
+            try:
+                host.wait_for_function("window.RACE3D.stats().title === 'OO팀 2026 송년회'", timeout=8000)
+            except Exception:
+                pass
+            check("3D 결승 현수막에 행사 이름",
+                  host.evaluate("window.RACE3D.stats().title") == "OO팀 2026 송년회",
+                  host.evaluate("window.RACE3D.stats().title"))
+
+            # ---------- 판매용 커스텀 2: 팀 사진(얼굴·로고) ----------
+            logo_path = os.path.join(SHOTS, "_upload_logo.png")
+            with open(logo_path, "wb") as f:
+                f.write(make_png(96, (255, 59, 92), checker=True))
+            host.set_input_files(".team-line[data-team='0'] input.logo-file", logo_path)
+            try:
+                host.wait_for_function(
+                    "window.RACE_STATE && window.RACE_STATE.teams[0].hasLogo === true", timeout=10000)
+            except Exception:
+                pass
+            st0 = api("/api/state?room=" + code)
+            check("팀 사진 업로드(서버 반영)",
+                  bool(st0["teams"][0]["hasLogo"]) and st0["teams"][0]["logoVer"] >= 1,
+                  st0["teams"][0])
+            check("참가 현황에 사진 썸네일",
+                  host.get_attribute(".team-line[data-team='0'] .logo-btn img", "src") is not None,
+                  host.get_attribute(".team-line[data-team='0'] .logo-btn img", "src"))
+            try:
+                host.wait_for_function("window.RACE3D.stats().badges[0] === 'logo'", timeout=10000)
+            except Exception:
+                pass
+            badges = host.evaluate("window.RACE3D.stats().badges")
+            check("3D 말 위 배지가 올린 사진으로 바뀜", badges[0] == "logo", badges)
+            check("사진 없는 팀은 이름 첫 글자 배지", badges[1] == "letter", badges)
+
+            # 참가자 팀 선택에도 사진이 보이는지
+            pctx0 = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+            pp0 = pctx0.new_page()
+            pp0.goto(BASE + "/play?room=" + code)
+            pp0.wait_for_selector(".team-btn")
+            pp0.wait_for_timeout(500)
+            check("참가자 팀 버튼에 사진", pp0.locator(".team-btn img.tlogo").count() == 1,
+                  pp0.locator(".team-btn img.tlogo").count())
+            shot(pp0, os.path.join(SHOTS, "1b_player_teamlogo.png"))
+            pctx0.close()
+
             shot(host, os.path.join(SHOTS, "1_host_lobby.png"))
 
             # ---------------- 참가자 화면 (390px) ----------------
@@ -203,9 +275,7 @@ def main():
             fl = p0.evaluate("window.__floorDb")
             check("마이크 음량이 잡힘(가짜 장치 톤)", mx > 0.05, "max %.2f / 현재 %.2f / 바닥 %.0fdB" % (mx, lvl, fl or 0))
 
-            # 효과음: 시작 버튼을 누르기 전에는 AudioContext가 없다
-            check("시작 전에는 오디오 꺼져 있음", host.evaluate("window.RaceAudio.state") == "none",
-                  host.evaluate("window.RaceAudio.state"))
+            # (오디오는 화면을 처음 누르는 순간 깨어난다 — 위에서 이미 확인)
 
             # ---------------- 경기 ----------------
             host.click("#startBtn")
@@ -305,6 +375,20 @@ def main():
             check("리셋 후 lobby", st["phase"] == "lobby", st["phase"])
             check("리셋 후 진행도 0", all(t["progress"] == 0 for t in st["teams"]))
 
+            # 팀 사진 지우기 → 3D 배지도 글자로 돌아오는지
+            host.click(".team-line[data-team='0'] .logo-x")
+            try:
+                host.wait_for_function("window.RACE3D.stats().badges[0] === 'letter'", timeout=10000)
+            except Exception:
+                pass
+            st = api("/api/state?room=" + code)
+            check("팀 사진 지우기", st["teams"][0]["hasLogo"] is False, st["teams"][0])
+            check("지운 뒤 3D 배지가 글자로 복귀",
+                  host.evaluate("window.RACE3D.stats().badges[0]") == "letter",
+                  host.evaluate("window.RACE3D.stats().badges"))
+            check("지운 뒤 썸네일도 사라짐",
+                  host.get_attribute(".team-line[data-team='0'] .logo-btn img", "src") is None)
+
             # 마이크 권한을 거부했을 때 안내가 뜨는지
             dctx = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
             dctx.add_init_script("""
@@ -331,6 +415,56 @@ def main():
             for pl in players:
                 pl["ctx"].close()
             hctx.close()
+
+            # ---------------- 이용권 PIN (별도 서버) ----------------
+            pin_port = PORT + 11
+            pin_base = "http://127.0.0.1:%d" % pin_port
+            pin_server = start_server(pin_port, {"ACCESS_PIN": "2468", "FREE_TEAMS": "2"})
+            check("PIN 서버 기동", wait_server_at(pin_base))
+            pinctx = browser.new_context(viewport={"width": 1280, "height": 800})
+            pp = pinctx.new_page()
+            pp.on("pageerror", lambda e: console_errors.append("PIN pageerror: " + str(e)))
+            pp.goto(pin_base + "/")
+            pp.wait_for_timeout(700)
+            check("PIN이 걸리면 첫 화면에 PIN 칸", not pp.locator("#pinLine").is_hidden())
+            check("무료 체험 팀 수 안내", "2팀" in pp.inner_text("#freeHint"), pp.inner_text("#freeHint"))
+
+            pp.select_option("#teams", "5")
+            pp.click("#createBtn")
+            pp.wait_for_timeout(500)
+            check("PIN 없이 5팀을 열려면 안내가 뜸",
+                  "/host" not in pp.url and "PIN" in pp.inner_text("#formMsg"), pp.inner_text("#formMsg"))
+            shot(pp, os.path.join(SHOTS, "8_pin_gate.png"))
+
+            pp.fill("#pinInput", "1111")
+            pp.click("#createBtn")
+            pp.wait_for_timeout(700)
+            check("틀린 PIN은 거절", "/host" not in pp.url and "PIN" in pp.inner_text("#formMsg"),
+                  pp.inner_text("#formMsg"))
+
+            pp.fill("#pinInput", "2468")
+            pp.click("#createBtn")
+            try:
+                pp.wait_for_url("**/host?room=*", timeout=10000)
+            except Exception:
+                pass
+            check("맞는 PIN으로 5팀 경기 열림", "/host?room=" in pp.url, pp.url.split("?")[-1])
+            pp.wait_for_selector(".lane", timeout=10000)
+            check("PIN으로 연 방도 진행자 화면 정상", pp.locator(".lane").count() == 5,
+                  pp.locator(".lane").count())
+
+            pp2 = pinctx.new_page()
+            pp2.goto(pin_base + "/")
+            pp2.wait_for_timeout(700)
+            pp2.select_option("#teams", "2")
+            pp2.click("#createBtn")
+            try:
+                pp2.wait_for_url("**/host?room=*", timeout=10000)
+            except Exception:
+                pass
+            check("무료 체험 2팀은 PIN 없이 열림", "/host?room=" in pp2.url)
+            pinctx.close()
+
             browser.close()
     finally:
         server.terminate()
@@ -338,6 +472,12 @@ def main():
             server.wait(timeout=5)
         except Exception:
             server.kill()
+        if pin_server is not None:
+            pin_server.terminate()
+            try:
+                pin_server.wait(timeout=5)
+            except Exception:
+                pin_server.kill()
 
     print("\n--- 브라우저 콘솔 오류 ---")
     if console_errors:

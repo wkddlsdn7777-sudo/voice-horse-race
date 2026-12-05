@@ -14,6 +14,8 @@ HTTP 폴링. 서버는 25Hz로 물리 계산(tick)을 돌린다.
 """
 
 import argparse
+import base64
+import hmac
 import json
 import math
 import os
@@ -47,6 +49,18 @@ MAX_PLAYERS = 200
 TEAM_COLORS = ["#ff3b5c", "#3b82f6", "#22c55e", "#facc15", "#a855f7", "#06b6d4"]
 ROOM_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 헷갈리는 O/0, I/1 제외
 
+# ---------------------------------------------------------------------------
+# 판매용 설정 (환경변수로만 바뀐다. 아무것도 없으면 지금처럼 완전 무료·무제한)
+# ---------------------------------------------------------------------------
+# ACCESS_PIN(또는 ADMIN_KEY)이 있으면 '무료 체험 팀 수'를 넘는 방을 열 때 PIN을 요구한다.
+#   예) ACCESS_PIN=1234 FREE_TEAMS=2  → 2팀까지는 누구나, 3~6팀은 PIN 필요
+ACCESS_PIN = (os.environ.get("ACCESS_PIN") or "").strip()
+ADMIN_KEY = (os.environ.get("ADMIN_KEY") or "").strip()
+FREE_TEAMS = max(2, min(6, int(os.environ.get("FREE_TEAMS") or "2")))
+MAX_LOGO_BYTES = 400 * 1024      # 사진/로고 1장 최대 용량(디코딩 후)
+EVENT_TITLE_MAX = 40
+TEAM_NAME_MAX = 16
+
 ROOMS = {}
 ROOMS_LOCK = threading.Lock()
 VERBOSE = False
@@ -79,6 +93,32 @@ def now_s():
     return time.time()
 
 
+def parse_logo(data):
+    """data URL("data:image/png;base64,...")을 검사해 ({"data":bytes,"mime":str}, None)을 돌려준다.
+    문제가 있으면 (None, 오류코드). 사진은 브라우저에서 320px 정사각형으로 줄여서 보낸다.
+    """
+    s = str(data or "")
+    m = re.match(r"^data:(image/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$", s)
+    if not m:
+        return None, "logo_bad_type"
+    mime, b64 = m.group(1), m.group(2)
+    if len(b64) > (MAX_LOGO_BYTES * 4) // 3 + 16:
+        return None, "logo_too_big"
+    try:
+        raw = base64.b64decode(b64, validate=False)
+    except Exception:
+        return None, "logo_bad_type"
+    if len(raw) > MAX_LOGO_BYTES:
+        return None, "logo_too_big"
+    if mime == "image/png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return None, "logo_bad_type"
+    if mime == "image/jpeg" and not raw.startswith(b"\xff\xd8\xff"):
+        return None, "logo_bad_type"
+    if mime == "image/webp" and not (raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"):
+        return None, "logo_bad_type"
+    return {"data": raw, "mime": mime}, None
+
+
 # ---------------------------------------------------------------------------
 # 모델
 # ---------------------------------------------------------------------------
@@ -95,11 +135,30 @@ class Player:
         self.last_tick = 0.0
 
 
+def pin_required():
+    return bool(ACCESS_PIN or ADMIN_KEY)
+
+
+def pin_ok(pin):
+    """ACCESS_PIN 또는 ADMIN_KEY 중 하나와 같으면 통과. 설정이 없으면 항상 통과."""
+    if not pin_required():
+        return True
+    pin = str(pin or "")
+    for ref in (ACCESS_PIN, ADMIN_KEY):
+        if ref and hmac.compare_digest(pin, ref):
+            return True
+    return False
+
+
 class Room:
-    def __init__(self, code, key, teams=5):
+    def __init__(self, code, key, teams=5, title=""):
         self.code = code
         self.key = key
+        self.title = title
         self.names = ["%d팀" % (i + 1) for i in range(teams)]
+        # 팀 사진/로고: dict(team -> {"data": bytes, "mime": str}) + 팀별 버전(캐시 무효화용)
+        self.logos = {}
+        self.logo_ver = [0] * teams
         self.players = {}
         self.phase = "lobby"          # lobby | countdown | racing | finished
         self.duration = DEFAULT_DURATION
@@ -274,6 +333,8 @@ class Room:
                 teams.append({
                     "id": i,
                     "name": self.names[i],
+                    "logoVer": self.logo_ver[i],
+                    "hasLogo": i in self.logos,
                     "color": TEAM_COLORS[i % len(TEAM_COLORS)],
                     "members": counts[i],
                     "progress": round(self.progress[i], 3),
@@ -290,6 +351,7 @@ class Room:
                 "elapsed": round(el, 2),
                 "duration": self.duration,
                 "track": TRACK_METERS,
+                "title": self.title,
                 "teams": teams,
                 "players": live,
                 "auto": self.auto,
@@ -372,6 +434,8 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             if n <= 0:
                 return {}
+            if n > 2 * 1024 * 1024:      # 사진 1장(≈530KB base64)보다 넉넉하되 폭주는 막는다
+                return {}
             raw = self.rfile.read(n)
             data = json.loads(raw.decode("utf-8"))
             return data if isinstance(data, dict) else {}
@@ -409,6 +473,31 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- API --------------------------------------------------------------
     def api_get(self, p, q):
+        if p == "/api/config":
+            return self.json({
+                "ok": True,
+                "pinRequired": pin_required(),
+                "freeTeams": FREE_TEAMS if pin_required() else 6,
+                "maxTeams": len(TEAM_COLORS),
+                "maxLogoKB": MAX_LOGO_BYTES // 1024,
+                "titleMax": EVENT_TITLE_MAX,
+                "nameMax": TEAM_NAME_MAX,
+            })
+        if p == "/api/logo":
+            code = (q.get("room", [""])[0] or "").upper()
+            r = ROOMS.get(code)
+            if not r:
+                return self.json({"ok": False, "error": "no_room"}, 404)
+            try:
+                i = int(q.get("team", ["-1"])[0])
+            except Exception:
+                i = -1
+            with r.lock:
+                item = r.logos.get(i)
+            if not item:
+                return self.json({"ok": False, "error": "no_logo"}, 404)
+            return self._send(item["data"], item["mime"], 200,
+                              "public, max-age=600")
         if p == "/api/state":
             code = (q.get("room", [""])[0] or "").upper()
             r = ROOMS.get(code)
@@ -438,6 +527,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/room":
             n = int(d.get("teams") or 5)
             n = max(2, min(len(TEAM_COLORS), n))
+            if pin_required() and n > FREE_TEAMS and not pin_ok(d.get("pin")):
+                return self.json({"ok": False, "error": "pin_required"}, 403)
+            title = re.sub(r"\s+", " ", str(d.get("title") or "")).strip()[:EVENT_TITLE_MAX]
             with ROOMS_LOCK:
                 for _ in range(50):
                     code = "".join(random.choice(ROOM_CHARS) for _ in range(4))
@@ -446,8 +538,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     return self.json({"ok": False, "error": "busy"}, 503)
                 key = uuid.uuid4().hex[:16]
-                ROOMS[code] = Room(code, key, n)
-            return self.json({"ok": True, "room": code, "key": key, "teams": n})
+                ROOMS[code] = Room(code, key, n, title)
+            return self.json({"ok": True, "room": code, "key": key, "teams": n, "title": title})
 
         code = (d.get("room") or "").upper()
         r = ROOMS.get(code)
@@ -497,9 +589,25 @@ class Handler(BaseHTTPRequestHandler):
             with r.lock:
                 if act == "rename":
                     i = int(d.get("team", -1))
-                    nm = re.sub(r"\s+", " ", str(d.get("name") or "")).strip()[:12]
+                    nm = re.sub(r"\s+", " ", str(d.get("name") or "")).strip()[:TEAM_NAME_MAX]
                     if 0 <= i < r.nteams and nm:
                         r.names[i] = nm
+                elif act == "title":
+                    r.title = re.sub(r"\s+", " ", str(d.get("value") or "")).strip()[:EVENT_TITLE_MAX]
+                elif act == "logo":
+                    i = int(d.get("team", -1))
+                    if not (0 <= i < r.nteams):
+                        return self.json({"ok": False, "error": "team_index"}, 400)
+                    item, err = parse_logo(d.get("data"))
+                    if err:
+                        return self.json({"ok": False, "error": err}, 413 if err == "logo_too_big" else 400)
+                    r.logos[i] = item
+                    r.logo_ver[i] += 1
+                elif act == "logoClear":
+                    i = int(d.get("team", -1))
+                    if 0 <= i < r.nteams and i in r.logos:
+                        del r.logos[i]
+                        r.logo_ver[i] += 1
                 elif act == "auto":
                     r.auto = bool(d.get("value"))
                 elif act == "duration":
@@ -517,6 +625,10 @@ class Handler(BaseHTTPRequestHandler):
                         r.names = (old + ["%d팀" % (i + 1) for i in range(n)])[:n]
                         r.progress = [0.0] * n
                         r.finish_time = [None] * n
+                        r.logo_ver = (r.logo_ver + [0] * n)[:n]
+                        for i in list(r.logos.keys()):
+                            if i >= n:
+                                del r.logos[i]
                         for pl in r.players.values():
                             if pl.team >= n:
                                 pl.team = n - 1

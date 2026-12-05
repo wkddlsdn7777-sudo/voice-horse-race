@@ -3,23 +3,37 @@
 """
 5팀 x 팀당 2명 = 10명 접속을 흉내 내는 부하/동작 테스트.
 
-  python3 test/simulate.py               # 두 시나리오 모두 (약 2분)
+  python3 test/simulate.py               # 모든 시나리오 (약 3분)
   python3 test/simulate.py --only voice  # 음성(음량) 시나리오만
+  python3 test/simulate.py --only sell   # 행사명·팀 사진·용량 제한만
+  python3 test/simulate.py --only pin    # 이용권 PIN 잠금만 (PIN 서버를 따로 띄움)
   python3 test/simulate.py --base http://127.0.0.1:8000
 
 시나리오 A: 목소리 음량으로 달리기
 시나리오 B: 마이크 없이 연타만으로 달리기
+시나리오 C: 운영 흐름(키 검증·리셋·팀 이름·제한시간 종료)
+시나리오 D: 판매용 커스텀(행사명·팀 사진 업로드/삭제·용량/형식 제한)
+시나리오 E: 이용권 PIN(무료 체험 팀 수·PIN 없이/틀리게/맞게)
 
 각 팀의 세기를 일부러 다르게 주고, 서버가 계산한 순위·결승 판정이
 의도한 순서와 같은지 확인한다.
 """
 import argparse
+import base64
 import json
+import os
+import socket
 import statistics
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from pngutil import make_png  # noqa: E402
 
 # 팀별 세기 (0=가장 약함, 4=가장 셈)
 VOICE_LEVEL = [0.95, 0.65, 0.40, 0.15, 0.00]   # 1팀이 가장 크게, 5팀은 무음
@@ -40,6 +54,37 @@ def post(base, path, obj):
 def get(base, path):
     with urllib.request.urlopen(base + path, timeout=10) as r:
         return json.loads(r.read().decode())
+
+
+def post_status(base, path, obj):
+    """실패(403/413)도 상태코드로 돌려준다."""
+    data = json.dumps(obj).encode()
+    req = urllib.request.Request(base + path, data=data,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode())
+        except Exception:
+            return e.code, {}
+
+
+def get_raw(base, path):
+    try:
+        with urllib.request.urlopen(base + path, timeout=10) as r:
+            return r.status, r.read(), r.headers.get("Content-Type")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers.get("Content-Type")
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
 
 
 def run_scenario(base, mode, teams=5, per_team=2, verbose=True):
@@ -194,10 +239,133 @@ def run_edge(base):
     return checks
 
 
+def run_sell(base):
+    """판매용 커스텀: 행사명·팀 이름·팀 사진 업로드와 용량/형식 제한."""
+    print("\n=== 시나리오 D. 판매용 커스텀 (행사명·팀 사진) ===")
+    r = post(base, "/api/room", {"teams": 4, "title": "  OO팀   2026  송년회 "})[0]
+    code, key = r["room"], r["key"]
+    checks = {}
+
+    checks["방을 열 때 행사명 저장(공백 정리)"] = r.get("title") == "OO팀 2026 송년회"
+    s = get(base, "/api/state?room=" + code)
+    checks["상태에 행사명 포함"] = s.get("title") == "OO팀 2026 송년회"
+
+    s = post(base, "/api/admin", {"room": code, "key": key, "action": "title",
+                                  "value": "2026 가을 체육대회"})[0]
+    checks["행사명 변경"] = s.get("title") == "2026 가을 체육대회"
+    s = post(base, "/api/admin", {"room": code, "key": key, "action": "title",
+                                  "value": "가" * 60})[0]
+    checks["행사명은 40자까지만 저장"] = len(s.get("title") or "") == 40
+
+    s = post(base, "/api/admin", {"room": code, "key": key, "action": "rename",
+                                  "team": 1, "name": "  마케팅   1팀 "})[0]
+    checks["팀 이름 변경(공백 정리)"] = s["teams"][1]["name"] == "마케팅 1팀"
+
+    png = make_png(64, (255, 59, 92))
+    url1 = "data:image/png;base64," + base64.b64encode(png).decode()
+    st, s = post_status(base, "/api/admin", {"room": code, "key": key, "action": "logo",
+                                             "team": 0, "data": url1})
+    checks["팀 사진 업로드"] = (st == 200 and s["teams"][0]["hasLogo"]
+                               and s["teams"][0]["logoVer"] == 1)
+    st2, body, ctype = get_raw(base, "/api/logo?room=%s&team=0" % code)
+    checks["업로드한 사진을 그대로 돌려줌"] = st2 == 200 and body == png and ctype == "image/png"
+
+    url2 = "data:image/png;base64," + base64.b64encode(make_png(64, (59, 130, 246))).decode()
+    st, s = post_status(base, "/api/admin", {"room": code, "key": key, "action": "logo",
+                                             "team": 0, "data": url2})
+    checks["사진을 바꾸면 버전이 올라감(화면 캐시 갱신)"] = st == 200 and s["teams"][0]["logoVer"] == 2
+
+    st, s = post_status(base, "/api/admin", {"room": code, "key": key, "action": "logoClear",
+                                             "team": 0})
+    checks["팀 사진 지우기"] = st == 200 and s["teams"][0]["hasLogo"] is False
+    checks["지운 사진은 404"] = get_raw(base, "/api/logo?room=%s&team=0" % code)[0] == 404
+
+    big = "data:image/png;base64," + base64.b64encode(png + b"\x00" * (500 * 1024)).decode()
+    st, s = post_status(base, "/api/admin", {"room": code, "key": key, "action": "logo",
+                                             "team": 0, "data": big})
+    checks["400KB 넘는 사진은 거부"] = st == 413 and s.get("error") == "logo_too_big"
+
+    st, s = post_status(base, "/api/admin", {"room": code, "key": key, "action": "logo", "team": 0,
+                                             "data": "data:image/gif;base64,R0lGODlhAQABAAAAACw="})
+    checks["이미지가 아닌 형식은 거부"] = st == 400 and s.get("error") == "logo_bad_type"
+
+    st, s = post_status(base, "/api/admin", {"room": code, "key": key, "action": "logo",
+                                             "team": 9, "data": url1})
+    checks["없는 팀 번호는 거부"] = st == 400
+
+    st, s = post_status(base, "/api/admin", {"room": code, "action": "title", "value": "몰래"})
+    checks["진행자 키 없이는 행사명 못 바꿈"] = st == 403
+
+    # 사진이 붙은 채로 경기가 정상 진행되는지 (그림이 상태를 방해하지 않는다)
+    post(base, "/api/admin", {"room": code, "key": key, "action": "logo", "team": 2, "data": url1})
+    post(base, "/api/admin", {"room": code, "key": key, "action": "duration", "value": 10})
+    d = post(base, "/api/join", {"room": code, "team": 2})[0]
+    post(base, "/api/start", {"room": code, "key": key})
+    t0 = time.time()
+    while time.time() - t0 < 20:
+        s = get(base, "/api/state?room=" + code)
+        post(base, "/api/tick", {"room": code, "playerId": d["playerId"], "level": 1.0, "taps": 0})
+        if s["phase"] == "finished":
+            break
+        time.sleep(0.2)
+    checks["사진·행사명이 있어도 경기가 정상 진행"] = s["phase"] == "finished"
+    return checks
+
+
+def run_pin(base):
+    """이용권 PIN: PIN이 설정된 서버를 따로 띄워 무료 체험 범위와 잠금을 확인한다."""
+    print("\n=== 시나리오 E. 이용권 PIN 잠금 ===")
+    checks = {}
+    port = free_port()
+    env = dict(os.environ, ACCESS_PIN="9876", FREE_TEAMS="2")
+    srv = subprocess.Popen([sys.executable, os.path.join(ROOT, "server.py"), "--port", str(port)],
+                           cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pin_base = "http://127.0.0.1:%d" % port
+    try:
+        ok = False
+        for _ in range(60):
+            try:
+                get(pin_base, "/healthz")
+                ok = True
+                break
+            except Exception:
+                time.sleep(0.2)
+        checks["PIN 서버가 뜸"] = ok
+        if not ok:
+            return checks
+
+        cfg = get(pin_base, "/api/config")
+        checks["설정에 PIN 필요가 표시됨"] = cfg.get("pinRequired") is True and cfg.get("freeTeams") == 2
+
+        st, _ = post_status(pin_base, "/api/room", {"teams": 2})
+        checks["무료 체험(2팀)은 PIN 없이 열림"] = st == 200
+
+        st, d = post_status(pin_base, "/api/room", {"teams": 5})
+        checks["5팀은 PIN 없이 안 열림"] = st == 403 and d.get("error") == "pin_required"
+
+        st, d = post_status(pin_base, "/api/room", {"teams": 5, "pin": "1111"})
+        checks["틀린 PIN은 거부"] = st == 403
+
+        st, d = post_status(pin_base, "/api/room", {"teams": 5, "pin": "9876"})
+        checks["맞는 PIN으로 5팀 열림"] = st == 200 and d.get("teams") == 5 and len(d.get("key") or "") >= 8
+
+        if st == 200:
+            s = get(pin_base, "/api/state?room=" + d["room"])
+            checks["PIN으로 연 방에서도 경기 시작"] = post(
+                pin_base, "/api/start", {"room": d["room"], "key": d["key"]})[0]["phase"] == "countdown"
+    finally:
+        srv.terminate()
+        try:
+            srv.wait(timeout=5)
+        except Exception:
+            srv.kill()
+    return checks
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
-    ap.add_argument("--only", choices=["voice", "tap", "edge"], default=None)
+    ap.add_argument("--only", choices=["voice", "tap", "edge", "sell", "pin"], default=None)
     a = ap.parse_args()
 
     all_checks = {}
@@ -207,6 +375,10 @@ def main():
         all_checks.update(run_scenario(a.base, "tap"))
     if a.only in (None, "edge"):
         all_checks.update(run_edge(a.base))
+    if a.only in (None, "sell"):
+        all_checks.update(run_sell(a.base))
+    if a.only in (None, "pin"):
+        all_checks.update(run_pin(a.base))
 
     print("\n" + "=" * 60)
     fails = 0

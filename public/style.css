@@ -151,6 +151,17 @@ body {
   .landing { padding-top: 5vh; }
 }
 
+/* 이용권 PIN */
+.pin-line { margin-top: 10px; }
+.pin-line.hidden { display: none; }
+.pin-hint { font-size: 11.5px; color: var(--muted); margin-top: 8px; line-height: 1.5; text-align: left; }
+.pin-hint b { color: var(--gold); }
+.pin-line input { letter-spacing: 6px; }
+.title-input input { letter-spacing: 0; text-transform: none; text-align: left; font-weight: 800; }
+.form-msg { min-height: 16px; font-size: 12.5px; font-weight: 700; margin-top: 8px; text-align: left; }
+.form-msg.err { color: var(--err); }
+.form-msg.ok { color: var(--ok); }
+
 /* ---------------------------------------------------------------- 진행자 */
 .host { height: 100vh; display: flex; flex-direction: column; }
 .top {
@@ -161,7 +172,18 @@ body {
   border-bottom: 1px solid rgba(255, 255, 255, .07);
   flex: 0 0 auto;
 }
-.brand { font-size: 21px; font-weight: 900; letter-spacing: -.4px; display: flex; align-items: center; gap: 10px; }
+.brand { font-size: 21px; font-weight: 900; letter-spacing: -.4px; display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand .hbrand { flex: 0 0 auto; }
+.brand-title {
+  min-width: 40px; max-width: 42vw;
+  padding: 2px 8px; margin: 0 -4px;
+  border-radius: 9px; outline: none;
+  border-bottom: 2px dashed transparent;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.brand-title:hover { border-bottom-color: rgba(255, 209, 102, .35); }
+.brand-title:focus { border-bottom-color: var(--gold); background: rgba(255, 255, 255, .07); text-overflow: clip; }
+.brand-title:empty::before { content: attr(data-default); color: rgba(255, 255, 255, .32); }
 .brand .tag {
   font-size: 10px; letter-spacing: 2px; font-weight: 800; color: var(--gold);
   border: 1px solid rgba(255, 209, 102, .35); border-radius: 6px; padding: 3px 7px;
@@ -292,10 +314,31 @@ body {
   background: #fff4d6; color: #7a5400; border-radius: 8px; padding: 7px 8px; text-align: left;
 }
 .teams-card { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 12px; }
-.teams-card h3 { margin: 0 0 8px; font-size: 12px; letter-spacing: 1.5px; color: var(--muted); font-weight: 800; }
-.team-line { display: flex; align-items: center; gap: 9px; padding: 5px 0; font-size: 14px; }
-.team-line .sw { width: 10px; height: 10px; border-radius: 3px; background: var(--c); }
-.team-line .cnt { margin-left: auto; color: var(--muted); font-weight: 700; font-variant-numeric: tabular-nums; }
+.teams-card h3 { margin: 0 0 8px; font-size: 12px; letter-spacing: 1.5px; color: var(--muted); font-weight: 800; display: flex; align-items: center; gap: 8px; }
+.teams-card h3 .mini-hint { margin-left: auto; font-size: 10px; letter-spacing: 0; color: rgba(255, 255, 255, .32); font-weight: 700; }
+.team-line { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 14px; }
+.team-line .sw { width: 10px; height: 10px; flex: 0 0 10px; border-radius: 3px; background: var(--c); }
+.team-line .nm { font-weight: 800; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-line .cnt { margin-left: auto; color: var(--muted); font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.logo-btn {
+  appearance: none; padding: 0; cursor: pointer; overflow: hidden;
+  flex: 0 0 30px; width: 30px; height: 30px; border-radius: 50%;
+  display: grid; place-items: center;
+  border: 1px dashed rgba(255, 255, 255, .25);
+  background: rgba(255, 255, 255, .05);
+  color: rgba(255, 255, 255, .55); font-size: 13px; font-weight: 900; line-height: 1;
+}
+.logo-btn:hover { border-color: var(--gold); color: var(--gold); }
+.logo-btn img { display: none; width: 100%; height: 100%; object-fit: cover; }
+.team-line.has-logo .logo-btn { border: 2px solid var(--c); box-shadow: 0 0 10px color-mix(in srgb, var(--c) 45%, transparent); }
+.team-line.has-logo .logo-btn img { display: block; }
+.team-line.has-logo .logo-btn span { display: none; }
+.logo-x {
+  appearance: none; border: 0; background: none; cursor: pointer;
+  padding: 2px 3px; font-size: 12px; line-height: 1;
+  color: rgba(255, 255, 255, .3);
+}
+.logo-x:hover { color: var(--err); }
 .controls { display: grid; grid-template-columns: 1fr auto; gap: 10px; }
 .controls .btn { padding: 18px; font-size: 17px; }
 .hint { font-size: 11.5px; color: rgba(255, 255, 255, .38); line-height: 1.5; }
@@ -324,6 +367,7 @@ body {
 .winner .crown { font-size: 84px; line-height: 1; animation: bounce 1.4s ease-in-out infinite; }
 @keyframes bounce { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-12px)} }
 .winner .wlabel { letter-spacing: 6px; font-size: 13px; color: var(--gold); font-weight: 800; margin: 6px 0 2px; }
+.winner .wtitle { font-size: clamp(14px, 2vw, 24px); letter-spacing: 1px; color: var(--muted); font-weight: 800; margin-bottom: 4px; }
 .winner .wname {
   font-size: clamp(48px, 10vw, 130px); font-weight: 900; line-height: 1.02; letter-spacing: -3px;
   color: var(--c, var(--gold));
@@ -345,6 +389,7 @@ canvas#confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-
 .p-top { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); font-weight: 700; flex: 0 0 auto; }
 .p-top .chip { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: rgba(255, 255, 255, .05); }
 .p-top .chip b { color: var(--ink); letter-spacing: 2px; }
+.p-top .chip.title { max-width: 46vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-weight: 800; }
 .p-top .spacer { flex: 1; }
 
 .p-body { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: center; gap: 14px; }
@@ -363,6 +408,10 @@ canvas#confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-
   box-shadow: 0 10px 24px color-mix(in srgb, var(--c) 35%, transparent);
   display: flex; flex-direction: column; align-items: center; gap: 3px;
   transition: transform .08s ease;
+}
+.team-btn .tlogo {
+  width: 40px; height: 40px; border-radius: 50%; object-fit: cover;
+  background: #fff; border: 2px solid rgba(0, 0, 0, .22); margin-bottom: 2px;
 }
 .team-btn:active { transform: scale(.96); }
 .team-btn small { font-size: 11px; font-weight: 800; opacity: .72; }
@@ -450,6 +499,7 @@ canvas#confetti { position: fixed; inset: 0; width: 100%; height: 100%; pointer-
   .qr-url { font-size: 10px; margin-top: 5px; }
   .teams-card { padding: 9px; }
   .team-line { padding: 3px 0; font-size: 13px; }
+  .logo-btn { flex-basis: 24px; width: 24px; height: 24px; font-size: 12px; }
   .controls .btn { padding: 13px; font-size: 15px; }
   .hint { font-size: 10.5px; }
   .top { padding: 10px 20px; }

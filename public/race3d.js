@@ -167,29 +167,99 @@ function makeShadowTexture() {
   });
 }
 
-function makeBannerTexture() {
-  return canvasTex(512, 128, (g, w, h) => {
+function makeBannerTexture(title) {
+  const txt = String(title || '').trim().slice(0, 40);
+  return canvasTex(1024, 112, (g, w, h) => {
     g.fillStyle = '#120d1c';
     g.fillRect(0, 0, w, h);
     // 체커 테두리
-    const cell = 16;
+    const cell = 22;
     for (let x = 0; x < w; x += cell) {
       g.fillStyle = ((x / cell) % 2 === 0) ? '#f5f5fa' : '#141020';
       g.fillRect(x, 0, cell, cell);
       g.fillRect(x, h - cell, cell, cell);
     }
-    g.fillStyle = '#ffd166';
-    g.font = '900 58px system-ui, sans-serif';
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    g.fillText('F I N I S H', w / 2, h / 2 + 2);
+    g.fillStyle = '#ffd166';
+    if (txt) {
+      let size = 56;
+      g.font = '900 ' + size + 'px system-ui, "Malgun Gothic", sans-serif';
+      while (g.measureText(txt).width > w - 140 && size > 22) {
+        size -= 4;
+        g.font = '900 ' + size + 'px system-ui, "Malgun Gothic", sans-serif';
+      }
+      g.fillText(txt, w / 2, h / 2 + 2);
+    } else {
+      g.font = '900 52px system-ui, sans-serif';
+      g.fillText('F I N I S H', w / 2, h / 2 + 2);
+    }
+  });
+}
+
+/* 팀 사진/로고를 동그랗게 잘라 배지 텍스처로 만든다. 사진이 없으면 팀 이름 첫 글자. */
+function badgeTexture(opts) {
+  const img = opts.img || null;
+  const color = opts.color || '#ffd166';
+  const letter = String(opts.letter || '?').slice(0, 1);
+  return canvasTex(256, 256, (g, w, h) => {
+    const cx = w / 2, cy = h / 2;
+    g.clearRect(0, 0, w, h);
+    // 팀 색 테두리
+    g.beginPath();
+    g.arc(cx, cy, 126, 0, Math.PI * 2);
+    g.fillStyle = color;
+    g.fill();
+    // 안쪽 (사진 영역)
+    g.save();
+    g.beginPath();
+    g.arc(cx, cy, 112, 0, Math.PI * 2);
+    g.clip();
+    if (img) {
+      const iw = img.naturalWidth || img.width;
+      const ih = img.naturalHeight || img.height;
+      const s = Math.min(iw, ih);
+      g.drawImage(img, (iw - s) / 2, (ih - s) / 2, s, s, 0, 0, w, h);
+    } else {
+      g.fillStyle = color;
+      g.fillRect(0, 0, w, h);
+      g.fillStyle = 'rgba(255,255,255,0.94)';
+      g.font = '900 128px system-ui, "Malgun Gothic", sans-serif';
+      g.textAlign = 'center';
+      g.textBaseline = 'middle';
+      g.fillText(letter, cx, cy + 8);
+    }
+    g.restore();
+    // 흰 테두리 + 위쪽 광택
+    g.beginPath();
+    g.arc(cx, cy, 112, 0, Math.PI * 2);
+    g.lineWidth = 9;
+    g.strokeStyle = 'rgba(255,255,255,0.92)';
+    g.stroke();
+    const gloss = g.createLinearGradient(0, 0, 0, h);
+    gloss.addColorStop(0, 'rgba(255,255,255,0.30)');
+    gloss.addColorStop(0.42, 'rgba(255,255,255,0.04)');
+    gloss.addColorStop(1, 'rgba(0,0,0,0.16)');
+    g.beginPath();
+    g.arc(cx, cy, 112, 0, Math.PI * 2);
+    g.fillStyle = gloss;
+    g.fill();
+  });
+}
+
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error('image'));
+    im.src = url;
   });
 }
 
 /* ------------------------------------------------------------------ 말 */
 const COATS = [0x8a5a33, 0x3a3230, 0x9c6b3f, 0xcabda9, 0x5d4030, 0xd8b078];
 
-function buildHorse(idx, teamColor) {
+function buildHorse(idx, teamColor, teamName) {
   const g = new THREE.Group();
   g.scale.setScalar(1.22);
   const coatMat = new THREE.MeshStandardMaterial({ color: COATS[idx % COATS.length], roughness: 0.6, metalness: 0.04 });
@@ -299,7 +369,21 @@ function buildHorse(idx, teamColor) {
   shadow.position.y = 0.012;
   g.add(shadow);
 
-  return { group: g, legs, tail, shadow, x: 0, speed: 0, gait: Math.random() * 6.28, idx };
+  /* --- 팀 사진/로고 배지 (항상 카메라를 바라보는 빌보드) --- */
+  const letter = Array.from(String(teamName || '?'))[0] || '?';
+  const badgeMat = new THREE.SpriteMaterial({
+    map: badgeTexture({ letter, color: teamColor }),
+    transparent: true, depthWrite: false
+  });
+  const badge = new THREE.Sprite(badgeMat);
+  badge.scale.set(1.35, 1.35, 1);
+  badge.position.set(-0.18, 3.02, 0);
+  g.add(badge);
+
+  return {
+    group: g, legs, tail, shadow, x: 0, speed: 0, gait: Math.random() * 6.28, idx,
+    badge, badgeMat, badgeKey: '', badgeKind: 'letter'
+  };
 }
 
 /* ------------------------------------------------------------------ 본체 */
@@ -414,7 +498,17 @@ export function start(canvas) {
   const finish = new THREE.Group();
   const postMat = new THREE.MeshStandardMaterial({ color: 0x1b1726, roughness: 0.6, metalness: 0.2 });
   const goldMat = new THREE.MeshStandardMaterial({ color: 0xffd166, emissive: 0xffb020, emissiveIntensity: 0.5, roughness: 0.35 });
-  const bannerMat = new THREE.MeshBasicMaterial({ map: makeBannerTexture(), side: THREE.DoubleSide });
+  const bannerMat = new THREE.MeshBasicMaterial({ map: makeBannerTexture(''), side: THREE.DoubleSide });
+  let bannerTitle = '';
+  function setBannerTitle(v) {
+    const t = String(v || '').trim();
+    if (t === bannerTitle) return;
+    bannerTitle = t;
+    const old = bannerMat.map;
+    bannerMat.map = makeBannerTexture(t);
+    bannerMat.needsUpdate = true;
+    if (old) old.dispose();
+  }
 
   function buildFinish(n) {
     finish.clear();
@@ -491,13 +585,13 @@ export function start(canvas) {
     if (sig === lastSig) return;
     lastSig = sig;
     if (n !== nTeams) {
-      for (const h of horses) world.remove(h.group);
+      for (const h of horses) removeHorse(h);
       horses = [];
       nTeams = n;
       buildTrack(n, cols);
       buildFinish(n);
       for (let i = 0; i < n; i++) {
-        const h = buildHorse(i, cols[i]);
+        const h = buildHorse(i, cols[i], teams[i] && teams[i].name);
         h.group.position.set(0, 0, laneZ(i, n));
         h.group.visible = true;
         world.add(h.group);
@@ -509,6 +603,42 @@ export function start(canvas) {
     colors = cols.slice();
   }
   let lastSig = '';
+
+  function removeHorse(h) {
+    world.remove(h.group);
+    if (h.badgeMat) { if (h.badgeMat.map) h.badgeMat.map.dispose(); h.badgeMat.dispose(); }
+  }
+
+  /* 배지 텍스처 교체: 사진이 있으면 사진, 없으면 팀 이름 첫 글자 */
+  function applyBadge(h, tex, kind) {
+    const old = h.badgeMat.map;
+    h.badgeMat.map = tex;
+    h.badgeMat.needsUpdate = true;
+    h.badgeKind = kind;
+    if (old) old.dispose();
+  }
+
+  function updateBadge(i, t, room) {
+    const h = horses[i];
+    if (!h) return;
+    const key = t.logoVer + '|' + t.name + '|' + (t.hasLogo ? 1 : 0) + '|' + (colors[i] || '');
+    if (h.badgeKey === key) return;
+    h.badgeKey = key;
+    const color = colors[i] || '#ffd166';
+    const letter = Array.from(String(t.name || '?'))[0] || '?';
+    if (t.hasLogo) {
+      const url = '/api/logo?room=' + encodeURIComponent(room) + '&team=' + i + '&v=' + t.logoVer;
+      loadImage(url).then((im) => {
+        if (h.badgeKey !== key) return;
+        applyBadge(h, badgeTexture({ img: im, color, letter }), 'logo');
+      }).catch(() => {
+        if (h.badgeKey !== key) return;
+        applyBadge(h, badgeTexture({ letter, color }), 'letter');
+      });
+    } else {
+      applyBadge(h, badgeTexture({ letter, color }), 'letter');
+    }
+  }
 
   function laneZ(i, n) { return ((n - 1) / 2 - i) * LANE_W; }
 
@@ -556,6 +686,13 @@ export function start(canvas) {
 
     const S = window.RACE_STATE;
     if (S && S.teams && S.teams.length) syncTeams(S.teams);
+    if (S && S.teams) {
+      setBannerTitle(S.title);
+      for (let i = 0; i < horses.length; i++) {
+        const t = S.teams[i];
+        if (t) updateBadge(i, t, S.room || '');
+      }
+    }
 
     const phase = S ? S.phase : 'lobby';
 
@@ -605,6 +742,10 @@ export function start(canvas) {
     }
 
     if (!isFinite(minX)) { minX = 0; maxX = 0; }
+
+    /* 출발선처럼 카메라가 가까이 붙을 때는 배지를 줄여 말을 가리지 않게 한다 */
+    const badgeScale = 1.35 * (0.55 + 0.45 * Math.min(1, Math.max(0, (cam.dist - 12) / 26)));
+    for (const h of horses) h.badge.scale.set(badgeScale, badgeScale, 1);
 
     /* 카메라: 말 전체가 화면에 들어오도록 거리 자동 조절.
        가까운 쪽 레인이 화면에서 더 크게 보이므로 그만큼 거리를 더 벌린다. */
@@ -696,6 +837,13 @@ export function start(canvas) {
         positions: horses.map(h => Math.round(h.x * 100) / 100),
         speeds: horses.map(h => Math.round(h.speed * 100) / 100),
         legs: horses.map(h => h.legs.map(L => Math.round(L.pivot.rotation.z * 1000) / 1000)),
+        badges: horses.map(h => h.badgeKind),
+        badgeTextures: horses.map(h => !!h.badgeMat.map),
+        title: bannerTitle,
+        badgeScreen: horses.map(h => {
+          const v = h.badge.getWorldPosition(new THREE.Vector3()).project(camera);
+          return [Math.round((v.x * 0.5 + 0.5) * 1000) / 10, Math.round((-v.y * 0.5 + 0.5) * 1000) / 10];
+        }),
         gait: horses.length ? Math.round(horses[0].gait * 100) / 100 : 0,
         webgl: renderer.getContext() ? 1 : 0,
         software: software ? 1 : 0,

@@ -13,7 +13,12 @@
 <div class="lights" id="lights"></div>
 
 <header class="top">
-  <div class="brand">🏇 연말 음성 경마 <span class="tag">2026 YEAR-END</span></div>
+  <div class="brand">
+    <span class="hbrand">🏇</span>
+    <span class="brand-title" id="eventTitle" contenteditable="true" spellcheck="false"
+          data-default="음성 경마" title="행사 이름을 눌러 고치기"></span>
+    <span class="tag">VOICE DERBY</span>
+  </div>
   <div class="meta"><span class="dot" id="dot"></span><span id="pcount">0명 접속</span></div>
   <button class="icon-btn" id="muteBtn" title="효과음 켜기/끄기" aria-label="효과음 켜기/끄기" aria-pressed="false">🔊</button>
   <div class="codebox">방 코드 <b id="code">----</b></div>
@@ -40,14 +45,14 @@
       <div class="qr-note hidden" id="qrNote"></div>
     </div>
     <div class="teams-card">
-      <h3>참가 현황</h3>
+      <h3>참가 현황 <small class="mini-hint">팀 사진·로고는 ＋</small></h3>
       <div id="teamList"></div>
     </div>
     <div class="controls">
       <button class="btn primary" id="startBtn">시작</button>
       <button class="btn" id="resetBtn">리셋</button>
     </div>
-    <div class="hint">Space: 시작 · R: 리셋 · M: 효과음 켜기/끄기 · 팀 이름은 눌러서 수정<br>마이크가 막히면 참가자 화면의 연타 버튼으로도 달립니다.</div>
+    <div class="hint">Space: 시작 · R: 리셋 · M: 효과음 켜기/끄기 · 제목·팀 이름은 눌러서 수정<br>마이크가 막히면 참가자 화면의 연타 버튼으로도 달립니다.</div>
   </aside>
 </main>
 
@@ -93,6 +98,7 @@ setTimeout(function () {
 let S = null;               // 마지막 서버 상태
 window.RACE_STATE = null;   // 3D 모듈이 읽어 가는 상태
 let lanes = [];             // 점수판 DOM 참조
+let teamRows = [];          // 참가 현황(사진 버튼) DOM 참조
 let shownRace = -1;
 let overlayMode = '';
 let goUntil = 0;
@@ -183,17 +189,111 @@ function buildBoard(n) {
 function rebuildTeamList(n) {
   const box = $('teamList');
   box.innerHTML = '';
+  teamRows = [];
   for (let i = 0; i < n; i++) {
     const d = document.createElement('div');
     d.className = 'team-line';
+    d.dataset.team = i;
     d.style.setProperty('--c', COLOR[i % COLOR.length]);
-    d.innerHTML = '<span class="sw"></span><span class="nm"></span><span class="cnt">0</span>';
+    d.innerHTML =
+      '<button class="logo-btn" title="팀 사진·로고 올리기" aria-label="팀 사진 올리기">' +
+        '<img alt=""><span>＋</span></button>' +
+      '<span class="sw"></span>' +
+      '<span class="nm"></span>' +
+      '<span class="cnt">0명</span>' +
+      '<button class="logo-x hidden" title="팀 사진 지우기" aria-label="팀 사진 지우기">✕</button>' +
+      '<input type="file" class="logo-file" accept="image/*" hidden>';
     box.appendChild(d);
+    const file = d.querySelector('.logo-file');
+    d.querySelector('.logo-btn').onclick = () => file.click();
+    file.onchange = () => { const f = file.files && file.files[0]; file.value = ''; if (f) uploadLogo(i, f); };
+    d.querySelector('.logo-x').onclick = () => clearLogo(i);
+    teamRows.push({
+      el: d, name: d.querySelector('.nm'), cnt: d.querySelector('.cnt'),
+      img: d.querySelector('.logo-btn img'), x: d.querySelector('.logo-x'), ver: -1
+    });
   }
 }
 
+// ---------------------------------------------------------------- 팀 사진/로고
+function paintLogoThumb(i, t) {
+  const R = teamRows[i];
+  if (!R) return;
+  R.ver = t.logoVer;
+  R.el.classList.toggle('has-logo', !!t.hasLogo);
+  R.x.classList.toggle('hidden', !t.hasLogo);
+  if (t.hasLogo) R.img.src = '/api/logo?room=' + ROOM + '&team=' + i + '&v=' + t.logoVer;
+  else R.img.removeAttribute('src');
+}
+
+// 사진을 320px 정사각형으로 줄여서 보낸다(용량·전송 시간 줄이기, 가운데 크롭)
+function resizeImage(file, size) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const im = new Image();
+    im.onload = () => {
+      let out = null;
+      try {
+        const c = document.createElement('canvas');
+        c.width = c.height = size;
+        const g = c.getContext('2d');
+        g.fillStyle = '#ffffff';
+        g.fillRect(0, 0, size, size);
+        const s = Math.max(1, Math.min(im.naturalWidth || im.width, im.naturalHeight || im.height));
+        const sx = ((im.naturalWidth || im.width) - s) / 2;
+        const sy = ((im.naturalHeight || im.height) - s) / 2;
+        g.drawImage(im, sx, sy, s, s, 0, 0, size, size);
+        const png = /png|webp/i.test(file.type || '');
+        out = c.toDataURL(png ? 'image/png' : 'image/jpeg', 0.86);
+      } catch (e) { out = null; }
+      URL.revokeObjectURL(url);
+      resolve(out);
+    };
+    im.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+    im.src = url;
+  });
+}
+
+async function uploadLogo(team, file) {
+  if (file.size > 12 * 1024 * 1024) { alert('사진이 너무 커요(12MB 이하). 다른 사진을 골라 주세요.'); return; }
+  const data = await resizeImage(file, 320);
+  if (!data) { alert('사진을 읽지 못했어요. JPG·PNG 사진으로 다시 시도해 주세요.'); return; }
+  let res = await admin('logo', { team: team, data: data });
+  if (res && res.error === 'logo_too_big') {
+    // 투명 PNG가 큰 경우 한 번은 JPEG로 다시 (알림 없이)
+    const alt = await resizeImage(file, 256);
+    if (alt && alt.indexOf('image/jpeg') === 0) res = await admin('logo', { team: team, data: alt });
+  }
+  if (!res || res.ok === false) {
+    alert(res && res.error === 'logo_too_big'
+      ? '사진 용량이 너무 커요. 더 작은 사진으로 다시 시도해 주세요.'
+      : '사진을 올리지 못했어요. 잠시 후 다시 시도해 주세요.');
+  }
+}
+
+async function clearLogo(team) {
+  await admin('logoClear', { team: team });
+}
+
+// ---------------------------------------------------------------- 행사 이름
+const titleEl = $('eventTitle');
+function paintTitle(title) {
+  const txt = (title || '').trim();
+  if (document.activeElement !== titleEl && titleEl.textContent !== txt) titleEl.textContent = txt;
+  document.title = (txt || '음성 경마') + ' · 진행자';
+}
+async function setTitle(v) {
+  const t = String(v || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  if ((S && S.title === t) || !KEY) return;
+  await admin('title', { value: t });
+}
+titleEl.addEventListener('blur', () => setTitle(titleEl.textContent));
+titleEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); titleEl.blur(); }
+});
+
 async function renameTeam(i, name) {
-  const nm = (name || '').trim().slice(0, 12);
+  const nm = (name || '').trim().slice(0, 16);
   if (!nm || !KEY) return;
   try {
     await fetch('/api/admin', {
@@ -247,6 +347,7 @@ function paint(s) {
   if (!s || !s.teams) return;
   if (lanes.length !== s.teams.length) buildBoard(s.teams.length);
 
+  paintTitle(s.title);
   $('pcount').textContent = s.players + '명 접속';
 
   s.teams.forEach((t, i) => {
@@ -257,6 +358,12 @@ function paint(s) {
     L.members.textContent = t.members ? t.members + '명' : '—';
     L.el.classList.toggle('done', t.finished);
     L.el.classList.toggle('lead', s.phase !== 'lobby' && !t.finished && t.rank === 1);
+    const R = teamRows[i];
+    if (R) {
+      if (R.name.textContent !== t.name) R.name.textContent = t.name;
+      R.cnt.textContent = (t.members || 0) + '명';
+      if (R.ver !== t.logoVer) paintLogoThumb(i, t);
+    }
   });
 
   $('clock').textContent = (s.phase === 'racing' ? s.elapsed : (s.phase === 'finished' ? Math.min(s.elapsed, s.duration) : 0)).toFixed(1) + 's';
@@ -375,6 +482,7 @@ function showWinner(s) {
   o.style.setProperty('--c', win ? win.color : '#ffd166');
   o.innerHTML =
     '<div class="winner">' +
+      (s.title ? '<div class="wtitle">' + escapeHtml(s.title) + '</div>' : '') +
       '<div class="crown">🏆</div>' +
       '<div class="wlabel">우 승</div>' +
       '<div class="wname">' + escapeHtml(win ? win.name : '-') + '</div>' +
@@ -396,15 +504,18 @@ function escapeHtml(s) {
 
 // ---------------------------------------------------------------- 조작
 async function admin(action, extra) {
-  if (!KEY) { alert('진행자 키가 없습니다. 첫 화면에서 다시 열어 주세요.'); return; }
+  if (!KEY) { alert('진행자 키가 없습니다. 첫 화면에서 다시 열어 주세요.'); return null; }
   try {
-    await fetch('/api/admin', {
+    const r = await fetch('/api/admin', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(Object.assign({ room: ROOM, key: KEY, action }, extra || {}))
     });
-    await poll();
-  } catch (e) {}
+    const d = await r.json();
+    if (d && d.ok && d.teams) { S = d; window.RACE_STATE = d; paint(d); }
+    else if (!d || d.ok === false) return d || null;
+    return d;
+  } catch (e) { return null; }
 }
 
 async function apiStart() {

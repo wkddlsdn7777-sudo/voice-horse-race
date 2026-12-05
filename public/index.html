@@ -16,6 +16,9 @@
 
   <div class="card">
     <label>진행자 (프로젝터·노트북 화면)</label>
+    <div class="row title-input" style="margin-bottom:10px">
+      <input id="titleInput" maxlength="40" placeholder="행사 이름 (예: OO팀 2026 송년회)" autocomplete="off">
+    </div>
     <div class="row">
       <select id="teams" class="btn" style="flex:0 0 120px">
         <option value="2">2팀</option>
@@ -26,6 +29,11 @@
       </select>
       <button class="btn primary" id="createBtn" style="flex:1">새 경기 열기 →</button>
     </div>
+    <div class="row pin-line hidden" id="pinLine">
+      <input id="pinInput" maxlength="20" placeholder="이용권 PIN" autocomplete="off" inputmode="numeric">
+    </div>
+    <div class="pin-hint hidden" id="freeHint"></div>
+    <div class="form-msg" id="formMsg"></div>
   </div>
 
   <div class="card">
@@ -58,16 +66,48 @@
 })();
 
 const $ = (id) => document.getElementById(id);
+let CFG = { pinRequired: false, freeTeams: 6, maxTeams: 6 };
+
+function msg(text, kind) {
+  const el = $('formMsg');
+  el.textContent = text || '';
+  el.className = 'form-msg' + (kind ? ' ' + kind : '');
+}
+
+// 서버 설정: 이용권 PIN이 걸려 있으면 무료 체험 팀 수를 안내하고 PIN 칸을 보여 준다
+(async function loadConfig() {
+  try {
+    const r = await fetch('/api/config', { cache: 'no-store' });
+    CFG = await r.json();
+  } catch (e) { return; }
+  if (CFG.pinRequired) {
+    $('pinLine').classList.remove('hidden');
+    const h = $('freeHint');
+    h.classList.remove('hidden');
+    h.innerHTML = '무료 체험은 <b>' + CFG.freeTeams + '팀</b>까지 바로 열립니다. ' +
+      '전체 ' + CFG.maxTeams + '팀·행사용은 <b>이용권 PIN</b>을 넣어 주세요.';
+    $('teams').value = String(CFG.freeTeams);
+  }
+})();
 
 $('createBtn').onclick = async () => {
   const btn = $('createBtn');
+  const teams = +$('teams').value;
+  const needsPin = CFG.pinRequired && teams > CFG.freeTeams;
+  const pin = needsPin ? ($('pinInput').value || '').trim() : '';
+  if (needsPin && !pin) {
+    msg('이용권 PIN을 넣어 주세요. (무료 체험은 ' + CFG.freeTeams + '팀까지)', 'err');
+    $('pinInput').focus();
+    return;
+  }
   btn.disabled = true;
   btn.textContent = '여는 중…';
+  msg('');
   try {
     const r = await fetch('/api/room', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ teams: +$('teams').value })
+      body: JSON.stringify({ teams: teams, pin: pin, title: ($('titleInput').value || '').trim() })
     });
     const d = await r.json();
     if (!d.ok) throw new Error(d.error);
@@ -75,9 +115,12 @@ $('createBtn').onclick = async () => {
   } catch (e) {
     btn.disabled = false;
     btn.textContent = '새 경기 열기 →';
-    alert('경기방을 열지 못했어요. 서버가 켜져 있는지 확인해 주세요.\n' + e.message);
+    if (String(e.message) === 'pin_required') msg('PIN이 맞지 않습니다. 이용권에 적힌 PIN을 확인해 주세요.', 'err');
+    else msg('경기방을 열지 못했어요. 서버가 켜져 있는지 확인해 주세요.', 'err');
   }
 };
+
+$('pinInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('createBtn').click(); });
 
 $('joinBtn').onclick = () => {
   const c = ($('codeInput').value || '').trim().toUpperCase();
